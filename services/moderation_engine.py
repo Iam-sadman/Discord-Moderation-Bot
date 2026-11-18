@@ -855,12 +855,15 @@ class ModerationEngine:
         if not matched:
             return {"success": False, "error": "No eligible targets matched the filter criteria"}
 
-        MAX_BULK_LIMIT = 250
-        if len(matched) > MAX_BULK_LIMIT:
-            return {
-                "success": False,
-                "error": f"Target count ({len(matched)}) exceeds maximum safety limit of {MAX_BULK_LIMIT} members"
-            }
+        # Destructive bulk actions (kick, ban, timeout) are capped at safety limit
+        # Bulk role assignment and removal (role_add, role_remove) have no target count limitation
+        if action_type not in ("role_add", "role_remove"):
+            MAX_BULK_LIMIT = 250
+            if len(matched) > MAX_BULK_LIMIT:
+                return {
+                    "success": False,
+                    "error": f"Target count ({len(matched)}) exceeds maximum safety limit of {MAX_BULK_LIMIT} members"
+                }
 
         job_id = f"job_{action_type}_{uuid.uuid4().hex[:10]}"
         targets_snapshot = [(m.id, str(m)) for m in matched]
@@ -906,7 +909,7 @@ class ModerationEngine:
             await self.db.update_bulk_job_status(job_id, "failed")
             return
 
-        targets = await self.db.get_bulk_job_targets(job_id, limit=500)
+        targets = await self.db.get_bulk_job_targets(job_id, limit=None)
         target_role = guild.get_role(role_id) if role_id else None
 
         for t in targets:

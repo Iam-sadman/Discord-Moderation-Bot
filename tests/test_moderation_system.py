@@ -514,7 +514,7 @@ class TestModerationSystem(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(self.mock_bot.user.id, matched_ids)
 
     async def test_22_bulk_limits_prevent_excessive_targets(self):
-        """22. Bulk actions reject targets exceeding bounded safety limits."""
+        """22. Destructive bulk actions reject targets exceeding bounded safety limits, while role actions are unlimited."""
         # Mock 300 members
         mock_members = []
         for i in range(300):
@@ -526,12 +526,21 @@ class TestModerationSystem(unittest.IsolatedAsyncioTestCase):
             mock_members.append(m)
 
         with patch.object(self.engine, "resolve_bulk_targets", return_value=(mock_members, 0)):
-            res = await self.engine.start_bulk_job(
+            # Destructive action (kick) exceeds safety limit of 250
+            res_kick = await self.engine.start_bulk_job(
+                guild_id=self.mock_guild.id, action_type="kick",
+                actor_id="admin", actor_name="Admin", filters={}, confirmation_phrase="CONFIRM KICK"
+            )
+            self.assertFalse(res_kick["success"])
+            self.assertIn("exceeds maximum safety limit", res_kick["error"])
+
+            # Role action (role_add) is unlimited and can exceed 250 targets
+            res_role = await self.engine.start_bulk_job(
                 guild_id=self.mock_guild.id, action_type="role_add",
                 actor_id="admin", actor_name="Admin", filters={}, role_id=self.mock_role.id
             )
-            self.assertFalse(res["success"])
-            self.assertIn("exceeds maximum safety limit", res["error"])
+            self.assertTrue(res_role["success"])
+            self.assertEqual(res_role["total_targets"], 300)
 
     async def test_23_confirmation_phrase_required_for_bulk_kick(self):
         """23. High-risk bulk actions require exact confirmation phrase."""

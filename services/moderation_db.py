@@ -655,12 +655,17 @@ class ModerationDB:
                 pass
             return job
 
-    async def get_bulk_job_targets(self, job_id: str, limit: int = 100, offset: int = 0) -> List[Dict[str, Any]]:
+    async def get_bulk_job_targets(self, job_id: str, limit: Optional[int] = 100, offset: int = 0) -> List[Dict[str, Any]]:
         await self.init_db()
         async with self.get_connection() as db:
-            cursor = await db.execute("""
-                SELECT * FROM bulk_job_targets WHERE job_id = ? ORDER BY id ASC LIMIT ? OFFSET ?
-            """, (job_id, limit, offset))
+            if limit is not None:
+                cursor = await db.execute("""
+                    SELECT * FROM bulk_job_targets WHERE job_id = ? ORDER BY id ASC LIMIT ? OFFSET ?
+                """, (job_id, limit, offset))
+            else:
+                cursor = await db.execute("""
+                    SELECT * FROM bulk_job_targets WHERE job_id = ? ORDER BY id ASC
+                """, (job_id,))
             return [dict(r) for r in await cursor.fetchall()]
 
     async def list_bulk_jobs(self, guild_id: int, limit: int = 20) -> List[Dict[str, Any]]:
