@@ -2637,7 +2637,7 @@
                 </div>
             </div>
 
-            <!-- Submissions Limits & Cooldown -->
+            <!-- Submissions Limits, Cooldown & Re-Edit Toggle -->
             <div class="gh-s282">
                 <div>
                     <label class="form-label">
@@ -2653,6 +2653,16 @@
                     <input type="number" id="fb-cooldown" class="form-control" min="0" value="60" placeholder="60">
                     <small class="text-muted gh-s219">Prevents repeated rapid spam clicks.</small>
                 </div>
+            </div>
+
+            <div class="gh-s283">
+                <label class="gh-s284">
+                    <input type="checkbox" id="fb-allow-edit" checked>
+                    Allow Users to Re-Edit Submissions
+                </label>
+                <p class="gh-s285">
+                    When enabled, submitters can update their answers before staff review (via "Edit My Response" or confirmation button).
+                </p>
             </div>
 
             <!-- Schedule Section -->
@@ -2742,11 +2752,17 @@
                     <input type="number" id="mq-new-max" class="form-control" min="1" max="1000" value="1000" title="Maximum Character Length" placeholder="1000">
                 </div>
             </div>
-            <div class="d-flex justify-between items-center">
-                <label class="gh-s298">
-                    <input type="checkbox" id="mq-new-required" checked>
-                    Mandatory / Required Field
-                </label>
+            <div class="d-flex justify-between items-center gap-2">
+                <div class="question-toggle-row">
+                    <label class="gh-s298">
+                        <input type="checkbox" id="mq-new-required" checked>
+                        Mandatory / Required Field
+                    </label>
+                    <label class="gh-s298" title="Block duplicate submissions if another active submission already used the same value for this field">
+                        <input type="checkbox" id="mq-new-unique">
+                        🔒 Unique Value (No Duplicates)
+                    </label>
+                </div>
                 <button type="button" class="btn btn-primary btn-sm" onclick="addNewQuestionSubmit()">
                     Add Question to Form
                 </button>
@@ -2794,10 +2810,16 @@
                 </div>
             </div>
             <div class="form-group mb-4">
-                <label class="gh-s298">
-                    <input type="checkbox" id="eq-required" checked>
-                    Mandatory / Required Field
-                </label>
+                <div class="question-toggle-row">
+                    <label class="gh-s298">
+                        <input type="checkbox" id="eq-required" checked>
+                        Mandatory / Required Field
+                    </label>
+                    <label class="gh-s298" title="Block duplicate submissions if another active submission already used the same value for this field">
+                        <input type="checkbox" id="eq-unique">
+                        🔒 Unique Value (No Duplicates)
+                    </label>
+                </div>
             </div>
             <div class="modal-footer">
                 <button type="button" class="btn btn-secondary" onclick="closeEditQuestionModal()">Cancel</button>
@@ -7932,9 +7954,13 @@ async function saveCurrentTemplate() {
             const destName = destCh ? `#${destCh.name}` : `#Channel (${f.dest_channel_id})`;
 
             const panelCh = f.panel_channel_id ? guildChannels.find(c => String(c.id) === String(f.panel_channel_id)) : null;
-            const panelName = panelCh ? `#${panelCh.name}` : (f.panel_message_id ? 'Published' : 'Not Published');
+            const panelName = f.panel_message_id
+                ? (panelCh ? `#${panelCh.name} (Published)` : `Published (Msg #${f.panel_message_id})`)
+                : (panelCh ? `#${panelCh.name} (Not Published)` : 'Not Published');
 
             const reviewText = f.review_enabled ? '✅ Required' : 'Disabled (Direct)';
+            const allowEditEnabled = (f.allow_edit === undefined || f.allow_edit === null) ? true : Boolean(f.allow_edit);
+            const allowEditText = allowEditEnabled ? '✏️ Enabled' : '🔒 Locked';
             const totalSubs = f.total_submissions || 0;
             const pendingSubs = f.pending_submissions || 0;
 
@@ -7976,6 +8002,10 @@ async function saveCurrentTemplate() {
                             <div class="form-card-stat-row">
                                 <span class="form-card-stat-label">Review Mode:</span>
                                 <span class="form-card-stat-value">${reviewText}</span>
+                            </div>
+                            <div class="form-card-stat-row">
+                                <span class="form-card-stat-label">User Re-Edit:</span>
+                                <span class="form-card-stat-value">${allowEditText}</span>
                             </div>
                         </div>
                     </div>
@@ -8049,6 +8079,7 @@ async function saveCurrentTemplate() {
         document.getElementById('fb-approved-role-box').style.display = 'none';
         document.getElementById('fb-max-subs').value = '0';
         document.getElementById('fb-cooldown').value = '60';
+        document.getElementById('fb-allow-edit').checked = true;
         document.getElementById('fb-opens-at').value = '';
         document.getElementById('fb-closes-at').value = '';
         document.getElementById('fb-submit-btn').innerText = 'Create Form';
@@ -8070,6 +8101,7 @@ async function saveCurrentTemplate() {
         document.getElementById('fb-approved-role-box').style.display = form.review_enabled ? 'block' : 'none';
         document.getElementById('fb-max-subs').value = form.max_submissions_per_user || 0;
         document.getElementById('fb-cooldown').value = form.cooldown_seconds || 60;
+        document.getElementById('fb-allow-edit').checked = (form.allow_edit === undefined || form.allow_edit === null) ? true : Boolean(form.allow_edit);
 
         // Populate datetime fields in true local time (avoiding UTC toISOString offset skew)
         if (form.opens_at) {
@@ -8133,6 +8165,7 @@ async function saveCurrentTemplate() {
         const approvedRoleId = document.getElementById('fb-approved-role').value || null;
         const maxSubs = parseInt(document.getElementById('fb-max-subs').value || 0);
         const cooldown = parseInt(document.getElementById('fb-cooldown').value || 60);
+        const allowEdit = document.getElementById('fb-allow-edit').checked;
 
         const opensVal = document.getElementById('fb-opens-at').value;
         const closesVal = document.getElementById('fb-closes-at').value;
@@ -8148,6 +8181,7 @@ async function saveCurrentTemplate() {
             approved_role_id: approvedRoleId,
             max_submissions_per_user: maxSubs,
             cooldown_seconds: cooldown,
+            allow_edit: allowEdit,
             opens_at: opensAt,
             closes_at: closesAt
         };
@@ -8266,6 +8300,7 @@ async function saveCurrentTemplate() {
             const isLast = idx === currentFormQuestions.length - 1;
             const styleBadge = q.style === 'paragraph' ? '📄 Paragraph' : '✏️ Short Text';
             const reqBadge = q.required ? '<span class="text-emerald font-semibold">Required</span>' : '<span class="text-dim">Optional</span>';
+            const uniqueBadge = q.is_unique ? '<span class="question-unique-badge">🔒 Unique (No Duplicates)</span>' : '';
 
             return `
                 <div class="question-item-card">
@@ -8279,6 +8314,7 @@ async function saveCurrentTemplate() {
                                 <span>${styleBadge}</span>
                                 <span>•</span>
                                 <span>${reqBadge}</span>
+                                ${uniqueBadge ? `<span>•</span>${uniqueBadge}` : ''}
                                 <span>•</span>
                                 <span>Limits: ${q.min_length || 0}-${q.max_length || 1000} chars</span>
                                 ${q.placeholder ? `<span>• Placeholder: "<em>${escapeHtml(q.placeholder)}</em>"</span>` : ''}
@@ -8304,6 +8340,7 @@ async function saveCurrentTemplate() {
         const minLen = parseInt(document.getElementById('mq-new-min').value || 0);
         const maxLen = parseInt(document.getElementById('mq-new-max').value || 1000);
         const required = document.getElementById('mq-new-required').checked;
+        const isUnique = document.getElementById('mq-new-unique').checked;
 
         if (!label) {
             alert('Please enter a question label or prompt.');
@@ -8316,7 +8353,8 @@ async function saveCurrentTemplate() {
             placeholder: placeholder,
             min_length: isNaN(minLen) ? 0 : minLen,
             max_length: isNaN(maxLen) ? 1000 : maxLen,
-            required: required
+            required: required,
+            is_unique: isUnique
         });
 
         if (res && res.success) {
@@ -8324,6 +8362,7 @@ async function saveCurrentTemplate() {
             document.getElementById('mq-new-placeholder').value = '';
             document.getElementById('mq-new-min').value = '0';
             document.getElementById('mq-new-max').value = '1000';
+            document.getElementById('mq-new-unique').checked = false;
             currentFormQuestions = res.questions || [];
             renderQuestionsList();
             await loadGuildForms();
@@ -8343,6 +8382,7 @@ async function saveCurrentTemplate() {
         document.getElementById('eq-min').value = q.min_length !== null && q.min_length !== undefined ? q.min_length : 0;
         document.getElementById('eq-max').value = q.max_length !== null && q.max_length !== undefined ? q.max_length : 1000;
         document.getElementById('eq-required').checked = Boolean(q.required);
+        document.getElementById('eq-unique').checked = Boolean(q.is_unique);
 
         document.getElementById('modal-edit-question').style.display = 'flex';
     }
@@ -8360,6 +8400,7 @@ async function saveCurrentTemplate() {
         const minLen = parseInt(document.getElementById('eq-min').value || 0);
         const maxLen = parseInt(document.getElementById('eq-max').value || 1000);
         const required = document.getElementById('eq-required').checked;
+        const isUnique = document.getElementById('eq-unique').checked;
 
         if (!label) {
             alert('Please enter a question label.');
@@ -8372,7 +8413,8 @@ async function saveCurrentTemplate() {
             placeholder: placeholder,
             min_length: isNaN(minLen) ? 0 : minLen,
             max_length: isNaN(maxLen) ? 1000 : maxLen,
-            required: required
+            required: required,
+            is_unique: isUnique
         });
 
         if (res && res.success) {
@@ -8536,12 +8578,13 @@ async function saveCurrentTemplate() {
         const sub = currentFormSubmissions.find(s => s.id === subId);
         if (!sub) return;
 
+        const editInfo = sub.edit_count > 0 ? ` • Edited ${sub.edit_count}x (${sub.edited_at || ''})` : '';
         document.getElementById('sd-modal-title').innerText = `Submission #${sub.id}`;
         document.getElementById('sd-header-info').innerHTML = `
             <img src="${sub.user_avatar_url || 'https://cdn.discordapp.com/embed/avatars/0.png'}" style="width: 44px; height: 44px; border-radius: 50%;">
             <div style="flex: 1;">
                 <div style="font-size: 15px; font-weight: 700; color: #ffffff;">${escapeHtml(sub.user_name)}#${sub.user_discriminator || '0'}</div>
-                <div style="font-size: 11px; color: var(--text-dim);">User ID: ${sub.user_id} • Submitted: ${sub.created_at}</div>
+                <div style="font-size: 11px; color: var(--text-dim);">User ID: ${sub.user_id} • Submitted: ${sub.created_at}${escapeHtml(editInfo)}</div>
             </div>
             <div>
                 <span style="font-weight: 700; text-transform: uppercase; font-size: 12px;">${sub.status}</span>

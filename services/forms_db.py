@@ -17,6 +17,13 @@ logger = logging.getLogger("FormsDB")
 DB_PATH = os.path.join(os.path.dirname(os.path.dirname(__file__)), "data", "forms.db")
 
 
+def normalize_unique_value(val: Any) -> str:
+    """Normalizes a field answer for case- and whitespace-insensitive uniqueness checks."""
+    if val is None:
+        return ""
+    return " ".join(str(val).strip().split()).casefold()
+
+
 class FormsDB:
     _instance: Optional["FormsDB"] = None
 
@@ -66,6 +73,7 @@ class FormsDB:
                     is_closed BOOLEAN DEFAULT 0,
                     max_submissions_per_user INTEGER DEFAULT 0,
                     cooldown_seconds INTEGER DEFAULT 60,
+                    allow_edit BOOLEAN DEFAULT 1,
                     created_by TEXT NOT NULL,
                     closed_report_sent BOOLEAN DEFAULT 0,
                     open_panel_synced BOOLEAN DEFAULT 0,
@@ -73,10 +81,14 @@ class FormsDB:
                     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 );
             """)
-            try:
-                await db.execute("ALTER TABLE forms ADD COLUMN open_panel_synced BOOLEAN DEFAULT 0;")
-            except Exception:
-                pass
+            for alter_sql in (
+                "ALTER TABLE forms ADD COLUMN open_panel_synced BOOLEAN DEFAULT 0;",
+                "ALTER TABLE forms ADD COLUMN allow_edit BOOLEAN DEFAULT 1;",
+            ):
+                try:
+                    await db.execute(alter_sql)
+                except Exception:
+                    pass
             await db.execute("CREATE INDEX IF NOT EXISTS idx_forms_guild ON forms(guild_id);")
             await db.execute("CREATE INDEX IF NOT EXISTS idx_forms_panel_msg ON forms(panel_message_id);")
 
@@ -91,11 +103,16 @@ class FormsDB:
                     required BOOLEAN DEFAULT 1,
                     min_length INTEGER DEFAULT 0,
                     max_length INTEGER DEFAULT 1000,
+                    is_unique BOOLEAN DEFAULT 0,
                     position INTEGER NOT NULL DEFAULT 1,
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                     FOREIGN KEY(form_id) REFERENCES forms(id) ON DELETE CASCADE
                 );
             """)
+            try:
+                await db.execute("ALTER TABLE form_questions ADD COLUMN is_unique BOOLEAN DEFAULT 0;")
+            except Exception:
+                pass
             await db.execute("CREATE INDEX IF NOT EXISTS idx_form_questions_form ON form_questions(form_id);")
             await db.execute("CREATE INDEX IF NOT EXISTS idx_form_questions_pos ON form_questions(form_id, position);")
 
@@ -116,18 +133,151 @@ class FormsDB:
                     reviewer_name TEXT,
                     review_note TEXT,
                     reviewed_at TIMESTAMP,
+                    edit_count INTEGER DEFAULT 0,
+                    edited_at TIMESTAMP,
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                     FOREIGN KEY(form_id) REFERENCES forms(id) ON DELETE CASCADE
                 );
             """)
+            for alter_sql in (
+                "ALTER TABLE form_submissions ADD COLUMN edit_count INTEGER DEFAULT 0;",
+                "ALTER TABLE form_submissions ADD COLUMN edited_at TIMESTAMP;",
+            ):
+                try:
+                    await db.execute(alter_sql)
+                except Exception:
+                    pass
             await db.execute("CREATE INDEX IF NOT EXISTS idx_form_subs_form ON form_submissions(form_id);")
             await db.execute("CREATE INDEX IF NOT EXISTS idx_form_subs_guild_user ON form_submissions(guild_id, user_id);")
             await db.execute("CREATE INDEX IF NOT EXISTS idx_form_subs_dest_msg ON form_submissions(dest_message_id);")
+
+            # 4. Atomic unique field value index table
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS form_unique_values (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    form_id INTEGER NOT NULL,
+                    question_id INTEGER NOT NULL,
+                    submission_id INTEGER NOT NULL,
+                    normalized_value TEXT NOT NULL,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    UNIQUE(form_id, question_id, normalized_value),
+                    FOREIGN KEY(form_id) REFERENCES forms(id) ON DELETE CASCADE,
+                    FOREIGN KEY(question_id) REFERENCES form_questions(id) ON DELETE CASCADE,
+                    FOREIGN KEY(submission_id) REFERENCES form_submissions(id) ON DELETE CASCADE
+                );
+            """)
+            await db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_form_unique_lookup ON form_unique_values(form_id, question_id, normalized_value);"
+            )
+            await db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_form_unique_sub ON form_unique_values(submission_id);"
+            )
+
+            # Ensure existing unique questions are indexed for non-rejected submissions
+            cur_uq = await db.execute("SELECT id, form_id FROM form_questions WHERE is_unique = 1")
+            uq_rows = await cur_uq.fetchall()
+            for uq in uq_rows:
+                await self._sync_unique_index_for_question(db, uq["form_id"], uq["id"])
 
             await db.commit()
 
         self._initialized = True
         logger.info("FormsDB initialized successfully at %s", self.db_path)
+
+    async def _sync_unique_index_for_question(self, db: aiosqlite.Connection, form_id: int, question_id: int) -> None:
+        """Backfills form_unique_values for a question marked unique from non-rejected submissions."""
+        cur = await db.execute(
+            "SELECT id, answers_json FROM form_submissions WHERE form_id = ? AND status != 'rejected' ORDER BY id ASC",
+            (form_id,)
+        )
+        rows = await cur.fetchall()
+        for row in rows:
+            try:
+                ans_dict = json.loads(row["answers_json"] or "{}")
+            except Exception:
+                continue
+            raw_val = ans_dict.get(str(question_id))
+            if raw_val is None:
+                raw_val = ans_dict.get(question_id)
+            norm = normalize_unique_value(raw_val)
+            if norm:
+                await db.execute(
+                    "INSERT OR IGNORE INTO form_unique_values (form_id, question_id, submission_id, normalized_value) VALUES (?, ?, ?, ?)",
+                    (form_id, question_id, row["id"], norm)
+                )
+
+    async def _collect_unique_conflicts(
+        self,
+        db: aiosqlite.Connection,
+        form_id: int,
+        unique_questions: List[Dict[str, Any]],
+        answers: Dict[str, Any],
+        exclude_sub_id: Optional[int] = None,
+    ) -> List[Dict[str, Any]]:
+        """Returns any unique-question values in `answers` that conflict with another active submission."""
+        conflicts: List[Dict[str, Any]] = []
+        for q in unique_questions:
+            qid = q["id"]
+            raw_val = answers.get(str(qid))
+            if raw_val is None:
+                raw_val = answers.get(qid)
+            norm = normalize_unique_value(raw_val)
+            if not norm:
+                continue
+
+            if exclude_sub_id is not None:
+                cur = await db.execute(
+                    "SELECT submission_id FROM form_unique_values WHERE form_id = ? AND question_id = ? AND normalized_value = ? AND submission_id != ? LIMIT 1",
+                    (form_id, qid, norm, exclude_sub_id)
+                )
+            else:
+                cur = await db.execute(
+                    "SELECT submission_id FROM form_unique_values WHERE form_id = ? AND question_id = ? AND normalized_value = ? LIMIT 1",
+                    (form_id, qid, norm)
+                )
+            existing = await cur.fetchone()
+            if existing:
+                conflicts.append({
+                    "question_id": qid,
+                    "label": q.get("label", f"Question #{qid}"),
+                    "value": str(raw_val).strip(),
+                    "normalized_value": norm,
+                    "existing_submission_id": existing[0],
+                })
+        return conflicts
+
+    async def _insert_unique_values_for_submission(
+        self,
+        db: aiosqlite.Connection,
+        form_id: int,
+        sub_id: int,
+        unique_questions: List[Dict[str, Any]],
+        answers: Dict[str, Any],
+        ignore_conflicts: bool = False,
+    ) -> Optional[Dict[str, Any]]:
+        """Inserts normalized unique-field rows for a submission; returns first conflict dict on IntegrityError."""
+        verb = "INSERT OR IGNORE" if ignore_conflicts else "INSERT"
+        for q in unique_questions:
+            qid = q["id"]
+            raw_val = answers.get(str(qid))
+            if raw_val is None:
+                raw_val = answers.get(qid)
+            norm = normalize_unique_value(raw_val)
+            if not norm:
+                continue
+            try:
+                await db.execute(
+                    f"{verb} INTO form_unique_values (form_id, question_id, submission_id, normalized_value) VALUES (?, ?, ?, ?)",
+                    (form_id, qid, sub_id, norm)
+                )
+            except aiosqlite.IntegrityError:
+                return {
+                    "question_id": qid,
+                    "label": q.get("label", f"Question #{qid}"),
+                    "value": str(raw_val).strip(),
+                    "normalized_value": norm,
+                }
+        return None
 
     # =========================================================================
     # Forms CRUD Operations
@@ -147,6 +297,7 @@ class FormsDB:
         closes_at: Optional[int] = None,
         max_submissions_per_user: int = 0,
         cooldown_seconds: int = 60,
+        allow_edit: bool = True,
         created_by: str = "System"
     ) -> int:
         """Creates a new form and returns its generated form ID."""
@@ -156,13 +307,14 @@ class FormsDB:
                 INSERT INTO forms (
                     guild_id, title, description, panel_channel_id, dest_channel_id,
                     review_enabled, approved_role_id, is_enabled, opens_at, closes_at,
-                    max_submissions_per_user, cooldown_seconds, created_by
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    max_submissions_per_user, cooldown_seconds, allow_edit, created_by
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 guild_id, title.strip(), description.strip() if description else None,
                 panel_channel_id, dest_channel_id, 1 if review_enabled else 0,
                 approved_role_id, 1 if is_enabled else 0, opens_at, closes_at,
-                max(0, max_submissions_per_user), max(0, cooldown_seconds), created_by
+                max(0, max_submissions_per_user), max(0, cooldown_seconds),
+                1 if allow_edit else 0, created_by
             ))
             await db.commit()
             return cursor.lastrowid
@@ -226,7 +378,7 @@ class FormsDB:
             "title", "description", "panel_channel_id", "panel_message_id",
             "dest_channel_id", "review_enabled", "approved_role_id", "is_enabled",
             "opens_at", "closes_at", "is_closed", "max_submissions_per_user",
-            "cooldown_seconds", "closed_report_sent", "open_panel_synced"
+            "cooldown_seconds", "allow_edit", "closed_report_sent", "open_panel_synced"
         }
         updates = []
         params = []
@@ -241,6 +393,10 @@ class FormsDB:
         # When opens_at is updated and open_panel_synced isn't explicitly set, reset open_panel_synced to 0
         if "opens_at" in fields and "open_panel_synced" not in fields:
             updates.append("open_panel_synced = 0")
+
+        # When reopening a form and closed_report_sent isn't explicitly set, reset closed_report_sent to 0
+        if fields.get("is_closed") is False and "closed_report_sent" not in fields:
+            updates.append("closed_report_sent = 0")
 
         if not updates:
             return False
@@ -343,7 +499,8 @@ class FormsDB:
         required: bool = True,
         min_length: int = 0,
         max_length: int = 1000,
-        position: Optional[int] = None
+        position: Optional[int] = None,
+        is_unique: bool = False,
     ) -> int:
         """Adds a question to a form. Automatically determines next position if unset."""
         await self.init_db()
@@ -370,11 +527,11 @@ class FormsDB:
 
             cursor = await db.execute("""
                 INSERT INTO form_questions (
-                    form_id, label, style, placeholder, required, min_length, max_length, position
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    form_id, label, style, placeholder, required, min_length, max_length, is_unique, position
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 form_id, safe_label, safe_style, safe_placeholder,
-                1 if required else 0, safe_min, safe_max, target_pos
+                1 if required else 0, safe_min, safe_max, 1 if is_unique else 0, target_pos
             ))
             await db.commit()
             return cursor.lastrowid
@@ -406,7 +563,7 @@ class FormsDB:
     async def update_question(self, form_id: int, question_id: int, **fields) -> bool:
         """Updates a question's attributes."""
         await self.init_db()
-        allowed = {"label", "style", "placeholder", "required", "min_length", "max_length", "position"}
+        allowed = {"label", "style", "placeholder", "required", "min_length", "max_length", "position", "is_unique"}
         updates = []
         params = []
         for key, val in fields.items():
@@ -417,7 +574,7 @@ class FormsDB:
                     val = str(val).strip()[:100]
                 elif key == "style" and val:
                     val = "paragraph" if str(val).lower() in ("paragraph", "long", "textarea") else "short"
-                elif key == "required":
+                elif key in ("required", "is_unique"):
                     val = 1 if val else 0
                 elif key in ("min_length", "max_length"):
                     val = max(0, min(int(val if val is not None else 0), 1000))
@@ -434,8 +591,17 @@ class FormsDB:
         sql = f"UPDATE form_questions SET {', '.join(updates)} WHERE id = ? AND form_id = ?"
         async with self.get_connection() as db:
             cursor = await db.execute(sql, params)
+            updated = cursor.rowcount > 0
+            if updated and "is_unique" in fields:
+                if fields["is_unique"]:
+                    await self._sync_unique_index_for_question(db, form_id, question_id)
+                else:
+                    await db.execute(
+                        "DELETE FROM form_unique_values WHERE form_id = ? AND question_id = ?",
+                        (form_id, question_id)
+                    )
             await db.commit()
-            return cursor.rowcount > 0
+            return updated
 
     async def delete_question(self, form_id: int, question_id: int) -> bool:
         """Deletes a question and adjusts remaining question positions."""
@@ -474,6 +640,160 @@ class FormsDB:
     # Submissions CRUD Operations
     # =========================================================================
 
+    async def find_duplicate_unique_fields(
+        self,
+        form_id: int,
+        questions: List[Dict[str, Any]],
+        answers: Dict[str, Any],
+        exclude_sub_id: Optional[int] = None,
+    ) -> List[Dict[str, Any]]:
+        """Checks a subset (or all) of questions marked unique for duplicate values against existing submissions."""
+        unique_qs = [q for q in questions if q.get("is_unique")]
+        if not unique_qs:
+            return []
+        await self.init_db()
+        async with self.get_connection() as db:
+            return await self._collect_unique_conflicts(db, form_id, unique_qs, answers, exclude_sub_id=exclude_sub_id)
+
+    async def create_submission_atomic(
+        self,
+        form_id: int,
+        guild_id: int,
+        user_id: int,
+        user_name: str,
+        user_discriminator: str,
+        user_avatar_url: Optional[str],
+        answers: Dict[str, Any],
+        status: str = "submitted",
+        dest_message_id: Optional[int] = None,
+    ) -> Tuple[Optional[int], List[Dict[str, Any]]]:
+        """
+        Atomically validates unique fields and creates a new submission inside a SQLite BEGIN IMMEDIATE transaction.
+        Returns (sub_id, []) on success, or (None, conflicts) if any unique field collides.
+        """
+        await self.init_db()
+        answers_str = json.dumps(answers, ensure_ascii=False)
+        async with self.get_connection() as db:
+            await db.execute("BEGIN IMMEDIATE")
+            try:
+                cur_q = await db.execute(
+                    "SELECT id, label FROM form_questions WHERE form_id = ? AND is_unique = 1 ORDER BY position ASC, id ASC",
+                    (form_id,)
+                )
+                unique_qs = [dict(r) for r in await cur_q.fetchall()]
+                conflicts = await self._collect_unique_conflicts(db, form_id, unique_qs, answers)
+                if conflicts:
+                    await db.rollback()
+                    return None, conflicts
+
+                cursor = await db.execute("""
+                    INSERT INTO form_submissions (
+                        form_id, guild_id, user_id, user_name, user_discriminator,
+                        user_avatar_url, status, answers_json, dest_message_id
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, (
+                    form_id, guild_id, user_id, user_name, user_discriminator,
+                    user_avatar_url, status, answers_str, dest_message_id
+                ))
+                sub_id = cursor.lastrowid
+
+                if status != "rejected" and unique_qs:
+                    conflict = await self._insert_unique_values_for_submission(db, form_id, sub_id, unique_qs, answers)
+                    if conflict:
+                        await db.rollback()
+                        return None, [conflict]
+
+                await db.commit()
+                return sub_id, []
+            except Exception:
+                await db.rollback()
+                raise
+
+    async def get_user_editable_submissions(
+        self,
+        form_id: int,
+        user_id: int,
+        guild_id: int,
+    ) -> List[Dict[str, Any]]:
+        """Returns the user's submissions that are still eligible for editing (status in submitted/pending)."""
+        await self.init_db()
+        async with self.get_connection() as db:
+            cursor = await db.execute("""
+                SELECT * FROM form_submissions
+                WHERE form_id = ? AND guild_id = ? AND user_id = ? AND status IN ('submitted', 'pending')
+                ORDER BY id DESC
+            """, (form_id, guild_id, user_id))
+            rows = await cursor.fetchall()
+            results = []
+            for r in rows:
+                item = dict(r)
+                try:
+                    item["answers"] = json.loads(item.get("answers_json") or "{}")
+                except Exception:
+                    item["answers"] = {}
+                results.append(item)
+            return results
+
+    async def update_submission_answers(
+        self,
+        sub_id: int,
+        guild_id: int,
+        user_id: int,
+        answers: Dict[str, Any],
+    ) -> Tuple[bool, List[Dict[str, Any]], str]:
+        """
+        Atomically updates a user's submission answers while enforcing unique-field constraints
+        (excluding the submission being edited). Returns (success, conflicts, reason).
+        """
+        await self.init_db()
+        answers_str = json.dumps(answers, ensure_ascii=False)
+        async with self.get_connection() as db:
+            await db.execute("BEGIN IMMEDIATE")
+            try:
+                cur = await db.execute(
+                    "SELECT id, form_id, user_id, status FROM form_submissions WHERE id = ? AND guild_id = ?",
+                    (sub_id, guild_id)
+                )
+                row = await cur.fetchone()
+                if not row or row["user_id"] != user_id:
+                    await db.rollback()
+                    return False, [], "not_found"
+                if row["status"] not in ("submitted", "pending"):
+                    await db.rollback()
+                    return False, [], "reviewed"
+
+                form_id = row["form_id"]
+                cur_q = await db.execute(
+                    "SELECT id, label FROM form_questions WHERE form_id = ? AND is_unique = 1 ORDER BY position ASC, id ASC",
+                    (form_id,)
+                )
+                unique_qs = [dict(r) for r in await cur_q.fetchall()]
+                conflicts = await self._collect_unique_conflicts(
+                    db, form_id, unique_qs, answers, exclude_sub_id=sub_id
+                )
+                if conflicts:
+                    await db.rollback()
+                    return False, conflicts, "duplicate"
+
+                await db.execute("""
+                    UPDATE form_submissions
+                    SET answers_json = ?, edit_count = COALESCE(edit_count, 0) + 1, edited_at = CURRENT_TIMESTAMP
+                    WHERE id = ? AND guild_id = ?
+                """, (answers_str, sub_id, guild_id))
+
+                await db.execute("DELETE FROM form_unique_values WHERE submission_id = ?", (sub_id,))
+                if unique_qs:
+                    conflict = await self._insert_unique_values_for_submission(db, form_id, sub_id, unique_qs, answers)
+                    if conflict:
+                        await db.rollback()
+                        return False, [conflict], "duplicate"
+
+                await db.commit()
+                return True, [], "ok"
+            except Exception:
+                await db.rollback()
+                raise
+
     async def create_submission(
         self,
         form_id: int,
@@ -499,8 +819,19 @@ class FormsDB:
                 form_id, guild_id, user_id, user_name, user_discriminator,
                 user_avatar_url, status, answers_str, dest_message_id
             ))
+            sub_id = cursor.lastrowid
+            if status != "rejected":
+                cur_q = await db.execute(
+                    "SELECT id, label FROM form_questions WHERE form_id = ? AND is_unique = 1",
+                    (form_id,)
+                )
+                unique_qs = [dict(r) for r in await cur_q.fetchall()]
+                if unique_qs:
+                    await self._insert_unique_values_for_submission(
+                        db, form_id, sub_id, unique_qs, answers, ignore_conflicts=True
+                    )
             await db.commit()
-            return cursor.lastrowid
+            return sub_id
 
     async def get_submission(self, sub_id: int, guild_id: Optional[int] = None) -> Optional[Dict[str, Any]]:
         """Retrieves a single submission, optionally scoped by guild_id."""
@@ -599,9 +930,12 @@ class FormsDB:
             if not row or not row[0]:
                 return None
             try:
-                # Handle SQLite timestamp parsing
+                # Handle SQLite timestamp parsing (CURRENT_TIMESTAMP stores UTC without tz suffix)
                 ts_str = row[0]
-                return datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
+                dt = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                return dt
             except Exception:
                 return None
 
@@ -646,8 +980,11 @@ class FormsDB:
                 SET status = ?, reviewer_id = ?, reviewer_name = ?, review_note = ?, reviewed_at = CURRENT_TIMESTAMP
                 WHERE id = ?
             """, (status, reviewer_id, reviewer_name, review_note, sub_id))
+            updated = cursor.rowcount > 0
+            if updated and status == "rejected":
+                await db.execute("DELETE FROM form_unique_values WHERE submission_id = ?", (sub_id,))
             await db.commit()
-            return cursor.rowcount > 0
+            return updated
 
     async def update_submission_dest_msg(self, sub_id: int, message_id: int) -> bool:
         """Updates the destination message ID of a submission."""

@@ -34,7 +34,18 @@ from discord.ext import commands
 
 from services.forms_db import FormsDB
 from services.forms_exporter import sanitize_csv_cell, build_export_data, generate_csv_bytes, generate_xlsx_bytes
-from cogs.forms import parse_relative_duration, DynamicFormOpenButton, DynamicFormReviewButton, build_panel_embed_and_view, FormPageModal, FormsCog
+from cogs.forms import (
+    parse_relative_duration,
+    DynamicFormOpenButton,
+    DynamicFormReviewButton,
+    DynamicFormEditLatestButton,
+    DynamicFormEditSubmissionButton,
+    build_panel_embed_and_view,
+    build_paginated_embeds,
+    FormPageModal,
+    FormMultiPageContinueView,
+    FormsCog,
+)
 from dashboard.app import create_dashboard
 
 
@@ -578,6 +589,714 @@ class TestFormsSystem(unittest.IsolatedAsyncioTestCase):
 
         stats = await self.db.get_submission_stats(self.guild_id, form_id)
         self.assertEqual(stats["total"], 10)
+
+    # =========================================================================
+    # 11. Regression Tests: Export asyncio, Cache, DB Cooldown, Drafts & Guards
+    # =========================================================================
+
+    async def test_18_export_csv_and_closed_report_asyncio(self):
+        """Test send_closed_report and cmd_export_form work with asyncio.to_thread without NameError."""
+        form_id = await self.db.create_form(
+            guild_id=self.guild_id,
+            title="Export Regression Form",
+            dest_channel_id=self.dest_channel_id
+        )
+        q1 = await self.db.add_question(form_id, "Name")
+        await self.db.create_submission(form_id, self.guild_id, 101, "UserA", "0", None, {str(q1): "Alice"})
+
+        cog = FormsCog(self.mock_bot)
+        cog.db = self.db
+
+        form = await self.db.get_form(self.guild_id, form_id)
+        await cog.send_closed_report(form)
+
+        self.mock_dest_channel.send.assert_called_once()
+        sent_kwargs = self.mock_dest_channel.send.call_args.kwargs
+        self.assertIsInstance(sent_kwargs.get("file"), discord.File)
+        updated = await self.db.get_form(self.guild_id, form_id)
+        self.assertEqual(updated["closed_report_sent"], 1)
+
+        # Also test /form export command callback for CSV & XLSX
+        inter = MagicMock(spec=discord.Interaction)
+        inter.guild_id = self.guild_id
+        inter.response = MagicMock()
+        inter.response.defer = AsyncMock()
+        inter.followup = MagicMock()
+        inter.followup.send = AsyncMock()
+
+        await cog.cmd_export_form.callback(cog, inter, form_id, format="csv", status="all")
+        await cog.cmd_export_form.callback(cog, inter, form_id, format="xlsx", status="all")
+        self.assertEqual(inter.followup.send.call_count, 2)
+
+    async def test_19_cache_invalidation_on_cog_and_api_mutations(self):
+        """Test that _form_cache is invalidated by slash commands, lifecycle task, and API toggles."""
+        form_id = await self.db.create_form(
+            guild_id=self.guild_id,
+            title="Cache Test Form",
+            dest_channel_id=self.dest_channel_id
+        )
+        q1 = await self.db.add_question(form_id, "Q1")
+
+        cog = FormsCog(self.mock_bot)
+        cog.db = self.db
+        self.mock_bot.get_cog.return_value = cog
+
+        user_mock = MagicMock(spec=discord.User)
+        user_mock.id = 888111222
+        inter = MagicMock(spec=discord.Interaction)
+        inter.guild = self.mock_guild
+        inter.guild_id = self.guild_id
+        inter.user = user_mock
+        inter.response = MagicMock()
+        inter.response.is_done.return_value = False
+        inter.response.send_modal = AsyncMock()
+        inter.response.send_message = AsyncMock()
+
+        # Populate cache via handle_form_open_interaction
+        await cog.handle_form_open_interaction(inter, form_id)
+        self.assertIn(form_id, cog._form_cache)
+
+        # Close via slash command -> invalidates cache
+        await cog.cmd_close_form.callback(cog, inter, form_id)
+        self.assertNotIn(form_id, cog._form_cache)
+
+        # Reopen via slash command -> clear open debounce so second user/click populates cache
+        await cog.cmd_reopen_form.callback(cog, inter, form_id)
+        cog.open_debounce.clear()
+        await cog.handle_form_open_interaction(inter, form_id)
+        self.assertIn(form_id, cog._form_cache)
+
+        await cog.cmd_add_question.callback(cog, inter, form_id, "Q2")
+        self.assertNotIn(form_id, cog._form_cache)
+
+        questions = await self.db.get_questions(form_id)
+        q2_id = questions[-1]["id"]
+        await cog.get_form_questions_fast(form_id)
+        cog._form_cache[form_id] = {"form": await self.db.get_form(self.guild_id, form_id), "questions": questions, "timestamp": time.time()}
+        await cog.cmd_delete_question.callback(cog, inter, form_id, q2_id)
+        self.assertNotIn(form_id, cog._form_cache)
+
+        # API toggle_status invalidates cache too
+        cog._form_cache[form_id] = {"form": await self.db.get_form(self.guild_id, form_id), "questions": [q1], "timestamp": time.time()}
+        async with self.client.session_transaction() as sess:
+            sess["user_id"] = "Admin"
+            sess["role"] = "Administrator"
+        with patch.object(self.app, "discord_bot", self.mock_bot):
+            res = await self.client.post(f"/api/guild/{self.guild_id}/forms/{form_id}/toggle_status")
+            self.assertEqual(res.status_code, 200)
+        self.assertNotIn(form_id, cog._form_cache)
+
+    async def test_20_db_cooldown_persistence_across_cog_restart(self):
+        """Test that cooldown falls back to SQLite UTC timestamp when in-memory cache is empty."""
+        form_id = await self.db.create_form(
+            guild_id=self.guild_id,
+            title="Persistent Cooldown Form",
+            dest_channel_id=self.dest_channel_id,
+            cooldown_seconds=120
+        )
+        await self.db.add_question(form_id, "Q1")
+
+        user_id = 444555666
+        await self.db.create_submission(form_id, self.guild_id, user_id, "CoolUser", "0", None, {"1": "Hi"})
+
+        last_dt = await self.db.get_last_user_submission_time(form_id, user_id)
+        self.assertIsNotNone(last_dt)
+        self.assertEqual(last_dt.tzinfo, timezone.utc)
+
+        # Fresh FormsCog simulates bot restart (empty cog.cooldowns)
+        fresh_cog = FormsCog(self.mock_bot)
+        fresh_cog.db = self.db
+
+        user_mock = MagicMock(spec=discord.User)
+        user_mock.id = user_id
+        inter = MagicMock(spec=discord.Interaction)
+        inter.guild = self.mock_guild
+        inter.user = user_mock
+        inter.response = MagicMock()
+        inter.response.is_done.return_value = False
+        inter.response.send_modal = AsyncMock()
+        inter.response.send_message = AsyncMock()
+
+        await fresh_cog.handle_form_open_interaction(inter, form_id)
+        inter.response.send_modal.assert_not_called()
+        inter.response.send_message.assert_called_once()
+        msg = inter.response.send_message.call_args.args[0]
+        self.assertIn("Please wait", msg)
+
+    async def test_21_expired_multipage_draft_blocked_cleanly(self):
+        """Test that page 2+ submission or continue click with an expired draft does not submit partial data."""
+        form_id = await self.db.create_form(
+            guild_id=self.guild_id,
+            title="MultiPage Draft Form",
+            dest_channel_id=self.dest_channel_id
+        )
+        for i in range(6):
+            await self.db.add_question(form_id, f"Question {i+1}")
+        form = await self.db.get_form(self.guild_id, form_id)
+        questions = await self.db.get_questions(form_id)
+
+        cog = FormsCog(self.mock_bot)
+        cog.db = self.db
+        draft_key = f"{form_id}:777000"
+
+        # 1. Modal on page 2 with missing draft_key
+        modal = FormPageModal(
+            form=form,
+            questions_chunk=questions[5:6],
+            page=2,
+            total_pages=2,
+            cog=cog,
+            draft_key=draft_key
+        )
+        user_mock = MagicMock(spec=discord.User)
+        user_mock.id = 777000
+        inter = MagicMock(spec=discord.Interaction)
+        inter.user = user_mock
+        inter.guild = self.mock_guild
+        inter.response = MagicMock()
+        inter.response.is_done.return_value = False
+        inter.response.send_message = AsyncMock()
+
+        await modal.on_submit(inter)
+        inter.response.send_message.assert_called_once()
+        self.assertIn("expired", inter.response.send_message.call_args.args[0].lower())
+        self.assertEqual(await self.db.count_user_submissions(form_id, 777000), 0)
+
+        # 2. Continue view button with missing draft_key
+        cont_view = FormMultiPageContinueView(form=form, next_page=2, total_pages=2, draft_key=draft_key, cog=cog)
+        inter_btn = MagicMock(spec=discord.Interaction)
+        inter_btn.response = MagicMock()
+        inter_btn.response.is_done.return_value = False
+        inter_btn.response.edit_message = AsyncMock()
+        inter_btn.response.send_modal = AsyncMock()
+
+        await cont_view.continue_page.callback(inter_btn)
+        inter_btn.response.send_modal.assert_not_called()
+        inter_btn.response.edit_message.assert_called_once()
+        self.assertIn("expired", inter_btn.response.edit_message.call_args.kwargs["content"].lower())
+
+    async def test_22_closed_report_sent_reset_on_reopen_and_reschedule(self):
+        """Test that closed_report_sent resets when reopening/rescheduling, but stays 1 on unrelated edits."""
+        now = int(time.time())
+        form_id = await self.db.create_form(
+            guild_id=self.guild_id,
+            title="Schedule Reset Form",
+            dest_channel_id=self.dest_channel_id,
+            closes_at=now + 3600
+        )
+        await self.db.mark_closed_report_sent(form_id)
+        await self.db.set_form_closed(self.guild_id, form_id, True)
+
+        # Unrelated PUT edit with same closes_at must NOT reset closed_report_sent
+        async with self.client.session_transaction() as sess:
+            sess["user_id"] = "Admin"
+            sess["role"] = "Administrator"
+        with patch.object(self.app, "discord_bot", self.mock_bot):
+            res = await self.client.put(f"/api/guild/{self.guild_id}/forms/{form_id}", json={
+                "title": "Schedule Reset Form Renamed",
+                "closes_at": now + 3600
+            })
+            self.assertEqual(res.status_code, 200)
+        form = await self.db.get_form(self.guild_id, form_id)
+        self.assertEqual(form["closed_report_sent"], 1)
+
+        # Reopen via cmd_reopen_form -> resets closed_report_sent
+        cog = FormsCog(self.mock_bot)
+        cog.db = self.db
+        inter = MagicMock(spec=discord.Interaction)
+        inter.guild_id = self.guild_id
+        inter.response = MagicMock()
+        inter.response.send_message = AsyncMock()
+        await cog.cmd_reopen_form.callback(cog, inter, form_id)
+
+        reopened = await self.db.get_form(self.guild_id, form_id)
+        self.assertEqual(reopened["is_closed"], 0)
+        self.assertEqual(reopened["closed_report_sent"], 0)
+
+        # Mark sent again, then reschedule via cmd_schedule_form -> resets closed_report_sent
+        await self.db.mark_closed_report_sent(form_id)
+        await cog.cmd_schedule_form.callback(cog, inter, form_id, duration="1h")
+        rescheduled = await self.db.get_form(self.guild_id, form_id)
+        self.assertEqual(rescheduled["closed_report_sent"], 0)
+
+    async def test_23_paginated_embeds_and_duplicate_review_guard(self):
+        """Test 25-field embed splitting and duplicate approval/rejection prevention."""
+        fields = [(f"Item {i}", f"Value {i}", True) for i in range(30)]
+        embeds = build_paginated_embeds("Main Title", "Main Title (Continued)", 0x6366F1, fields)
+        self.assertEqual(len(embeds), 2)
+        self.assertEqual(len(embeds[0].fields), 25)
+        self.assertEqual(len(embeds[1].fields), 5)
+
+        form_id = await self.db.create_form(
+            guild_id=self.guild_id,
+            title="Review Guard Form",
+            dest_channel_id=self.dest_channel_id,
+            review_enabled=True
+        )
+        sub_id = await self.db.create_submission(
+            form_id, self.guild_id, 333222111, "Applicant", "0", None, {"1": "Yes"}, status="pending"
+        )
+        cog = FormsCog(self.mock_bot)
+        cog.db = self.db
+        self.mock_bot.get_cog.return_value = cog
+        self.mock_bot.fetch_user = AsyncMock(return_value=None)
+
+        form = await self.db.get_form(self.guild_id, form_id)
+        reviewer = MagicMock(spec=discord.User)
+        reviewer.id = 999000
+        reviewer.name = "ModUser"
+
+        # First approval succeeds
+        first = await cog.process_approval(None, sub_id, form, "Approved!", reviewer_user=reviewer)
+        self.assertTrue(first)
+
+        # Second approval or rejection must be blocked
+        second = await cog.process_rejection(None, sub_id, form, "Wait no", reviewer_user=reviewer)
+        self.assertFalse(second)
+        sub = await self.db.get_submission(sub_id)
+        self.assertEqual(sub["status"], "approved")
+
+        # Dashboard API duplicate review returns 409 Conflict
+        async with self.client.session_transaction() as sess:
+            sess["user_id"] = "Admin"
+            sess["role"] = "Administrator"
+        with patch.object(self.app, "discord_bot", self.mock_bot):
+            res = await self.client.post(
+                f"/api/guild/{self.guild_id}/forms/{form_id}/submissions/{sub_id}/review",
+                json={"action": "reject", "note": "Late reject"}
+            )
+            self.assertEqual(res.status_code, 409)
+
+    # =========================================================================
+    # 12. New Features & Fixes: Panel Move, Submission Re-Edit & Unique Fields
+    # =========================================================================
+
+    async def test_24_panel_channel_move_deletes_old_and_posts_new(self):
+        """Test moving a published panel from Channel 01 to Channel 02 deletes old message and posts in Channel 02."""
+        ch1_id = 100001
+        ch2_id = 100002
+
+        ch1_msg = MagicMock(spec=discord.Message)
+        ch1_msg.id = 900001
+        ch1_msg.jump_url = "https://discord.com/channels/1/100001/900001"
+        ch1_msg.delete = AsyncMock()
+        ch1_msg.edit = AsyncMock()
+
+        ch2_msg = MagicMock(spec=discord.Message)
+        ch2_msg.id = 900002
+        ch2_msg.jump_url = "https://discord.com/channels/1/100002/900002"
+        ch2_msg.delete = AsyncMock()
+        ch2_msg.edit = AsyncMock()
+
+        ch1 = MagicMock(spec=discord.TextChannel)
+        ch1.id = ch1_id
+        ch1.name = "channel-01"
+        ch1.send = AsyncMock(return_value=ch1_msg)
+        ch1.fetch_message = AsyncMock(return_value=ch1_msg)
+
+        ch2 = MagicMock(spec=discord.TextChannel)
+        ch2.id = ch2_id
+        ch2.name = "channel-02"
+        ch2.send = AsyncMock(return_value=ch2_msg)
+        ch2.fetch_message = AsyncMock(side_effect=discord.NotFound(MagicMock(status=404), "Not Found"))
+
+        ch_map = {
+            self.dest_channel_id: self.mock_dest_channel,
+            ch1_id: ch1,
+            ch2_id: ch2,
+        }
+        self.mock_guild.get_channel.side_effect = lambda cid: ch_map.get(cid)
+        self.mock_bot.get_channel.side_effect = lambda cid: ch_map.get(cid)
+
+        cog = FormsCog(self.mock_bot)
+        cog.db = self.db
+        self.mock_bot.get_cog.return_value = cog
+
+        form_id = await self.db.create_form(
+            guild_id=self.guild_id,
+            title="Channel Move Form",
+            dest_channel_id=self.dest_channel_id,
+            panel_channel_id=ch1_id
+        )
+        await self.db.add_question(form_id, "Your Name")
+
+        async with self.client.session_transaction() as sess:
+            sess["user_id"] = "Admin"
+            sess["role"] = "Administrator"
+
+        with patch.object(self.app, "discord_bot", self.mock_bot):
+            # 1. Publish initially to Channel 01
+            res_pub = await self.client.post(f"/api/guild/{self.guild_id}/forms/{form_id}/publish", json={})
+            self.assertEqual(res_pub.status_code, 200)
+            ch1.send.assert_called_once()
+
+            form = await self.db.get_form(self.guild_id, form_id)
+            self.assertEqual(form["panel_channel_id"], ch1_id)
+            self.assertEqual(form["panel_message_id"], ch1_msg.id)
+
+            # 2. Update form via Dashboard PUT changing panel_channel_id from Channel 01 -> Channel 02
+            res_upd = await self.client.put(f"/api/guild/{self.guild_id}/forms/{form_id}", json={
+                "title": "Channel Move Form",
+                "panel_channel_id": ch2_id
+            })
+            self.assertEqual(res_upd.status_code, 200)
+            upd_data = await res_upd.get_json()
+            self.assertTrue(upd_data["panel_moved"])
+
+            ch1_msg.delete.assert_awaited_once()
+            ch2.send.assert_awaited_once()
+
+            moved_form = await self.db.get_form(self.guild_id, form_id)
+            self.assertEqual(moved_form["panel_channel_id"], ch2_id)
+            self.assertEqual(moved_form["panel_message_id"], ch2_msg.id)
+
+            # 3. Clearing panel_channel_id removes panel and clears panel_message_id
+            res_clear = await self.client.put(f"/api/guild/{self.guild_id}/forms/{form_id}", json={
+                "panel_channel_id": None
+            })
+            self.assertEqual(res_clear.status_code, 200)
+            cleared_form = await self.db.get_form(self.guild_id, form_id)
+            self.assertIsNone(cleared_form["panel_channel_id"])
+            self.assertIsNone(cleared_form["panel_message_id"])
+
+        # 4. If panel message was manually deleted on Discord, refresh_panel_message clears stale panel_message_id
+        await self.db.update_panel_message(form_id, ch2_id, 999888777)
+        stale_form = await self.db.get_form(self.guild_id, form_id)
+        refreshed = await cog.refresh_panel_message(stale_form)
+        self.assertFalse(refreshed)
+        after_refresh = await self.db.get_form(self.guild_id, form_id)
+        self.assertIsNone(after_refresh["panel_message_id"])
+
+    async def test_25_user_submission_reedit_single_and_multipage(self):
+        """Test users re-editing their submissions via button/panel, pre-filled modals, in-place embed edit, and review lock."""
+        form_id = await self.db.create_form(
+            guild_id=self.guild_id,
+            title="Editable Form",
+            dest_channel_id=self.dest_channel_id,
+            max_submissions_per_user=1,
+            cooldown_seconds=120,
+            review_enabled=True,
+            allow_edit=True
+        )
+        q1 = await self.db.add_question(form_id, "Nickname")
+        q2 = await self.db.add_question(form_id, "Bio", style="paragraph")
+
+        cog = FormsCog(self.mock_bot)
+        cog.db = self.db
+
+        dest_msg = MagicMock(spec=discord.Message)
+        dest_msg.id = 777111
+        dest_msg.edit = AsyncMock()
+        self.mock_dest_channel.send = AsyncMock(return_value=dest_msg)
+        self.mock_dest_channel.fetch_message = AsyncMock(return_value=dest_msg)
+
+        user_mock = MagicMock(spec=discord.User)
+        user_mock.id = 222333444
+        user_mock.name = "EditorUser"
+        user_mock.discriminator = "0"
+        user_mock.mention = "<@222333444>"
+        user_mock.display_avatar.url = "https://example.com/av.png"
+
+        # 1. Submit initial response
+        inter_sub = MagicMock(spec=discord.Interaction)
+        inter_sub.guild = self.mock_guild
+        inter_sub.user = user_mock
+        inter_sub.response = MagicMock()
+        inter_sub.response.is_done.return_value = False
+        inter_sub.response.defer = AsyncMock(side_effect=lambda *a, **kw: setattr(inter_sub.response.is_done, "return_value", True))
+        inter_sub.response.send_message = AsyncMock()
+        inter_sub.followup = MagicMock()
+        inter_sub.followup.send = AsyncMock()
+
+        form = await self.db.get_form(self.guild_id, form_id)
+        await cog.finalize_submission(inter_sub, form, {str(q1): "OldNick", str(q2): "OldBio"})
+
+        # Confirmation reply includes Edit Submission button
+        reply_view = inter_sub.followup.send.call_args.kwargs.get("view")
+        self.assertIsNotNone(reply_view)
+        self.assertTrue(any(isinstance(c, DynamicFormEditSubmissionButton) for c in reply_view.children))
+
+        # Public panel includes both Fill Form and Edit My Response buttons
+        _, panel_view = build_panel_embed_and_view(form)
+        self.assertTrue(any(isinstance(c, DynamicFormEditLatestButton) for c in panel_view.children))
+
+        # 2. Clicking Edit My Response opens pre-filled modal even while cooldown & max_submissions are active
+        inter_edit = MagicMock(spec=discord.Interaction)
+        inter_edit.guild = self.mock_guild
+        inter_edit.user = user_mock
+        inter_edit.response = MagicMock()
+        inter_edit.response.is_done.return_value = False
+        inter_edit.response.send_modal = AsyncMock()
+        inter_edit.response.send_message = AsyncMock()
+
+        await cog.handle_form_edit_latest_interaction(inter_edit, form_id)
+        inter_edit.response.send_modal.assert_called_once()
+        edit_modal: FormPageModal = inter_edit.response.send_modal.call_args.args[0]
+        self.assertIsNotNone(edit_modal.edit_sub_id)
+        self.assertEqual(edit_modal.inputs[q1].default, "OldNick")
+        self.assertEqual(edit_modal.inputs[q2].default, "OldBio")
+
+        # 3. User updates values and submits modal
+        edit_modal.inputs[q1]._value = "FixedNick"
+        edit_modal.inputs[q2]._value = "FixedBio"
+        inter_modal_sub = MagicMock(spec=discord.Interaction)
+        inter_modal_sub.guild = self.mock_guild
+        inter_modal_sub.user = user_mock
+        inter_modal_sub.response = MagicMock()
+        inter_modal_sub.response.is_done.return_value = False
+        inter_modal_sub.response.defer = AsyncMock(side_effect=lambda *a, **kw: setattr(inter_modal_sub.response.is_done, "return_value", True))
+        inter_modal_sub.response.send_message = AsyncMock()
+        inter_modal_sub.followup = MagicMock()
+        inter_modal_sub.followup.send = AsyncMock()
+
+        await edit_modal.on_submit(inter_modal_sub)
+
+        # Verify DB updated in-place & destination Discord message edited in-place
+        subs = await self.db.list_submissions(self.guild_id, form_id)
+        self.assertEqual(len(subs), 1)
+        self.assertEqual(subs[0]["answers"][str(q1)], "FixedNick")
+        self.assertEqual(subs[0]["answers"][str(q2)], "FixedBio")
+        self.assertEqual(subs[0]["edit_count"], 1)
+        dest_msg.edit.assert_awaited_once()
+        edited_embeds = dest_msg.edit.call_args.kwargs["embeds"]
+        self.assertIn("Edited Submission", edited_embeds[0].title)
+
+        # 4. Once staff approves the submission, user can no longer edit it
+        reviewer = MagicMock(spec=discord.User)
+        reviewer.id = 999
+        reviewer.name = "Reviewer"
+        self.mock_bot.fetch_user = AsyncMock(return_value=None)
+        await cog.process_approval(None, subs[0]["id"], form, "Looks good", reviewer_user=reviewer)
+
+        inter_blocked = MagicMock(spec=discord.Interaction)
+        inter_blocked.guild = self.mock_guild
+        inter_blocked.user = user_mock
+        inter_blocked.response = MagicMock()
+        inter_blocked.response.is_done.return_value = False
+        inter_blocked.response.send_modal = AsyncMock()
+        inter_blocked.response.send_message = AsyncMock()
+
+        await cog.handle_form_edit_latest_interaction(inter_blocked, form_id)
+        inter_blocked.response.send_modal.assert_not_called()
+        self.assertIn("already been reviewed", inter_blocked.response.send_message.call_args.args[0])
+
+        # 5. Multi-page (6 questions) edit flow preserves prefilled answers across pages
+        mp_form_id = await self.db.create_form(
+            guild_id=self.guild_id,
+            title="MultiPage Editable",
+            dest_channel_id=self.dest_channel_id,
+            allow_edit=True
+        )
+        mp_qids = [await self.db.add_question(mp_form_id, f"MP Q{i+1}") for i in range(6)]
+        mp_form = await self.db.get_form(self.guild_id, mp_form_id)
+        mp_answers = {str(qid): f"Prev {i+1}" for i, qid in enumerate(mp_qids)}
+        mp_sub_id = await self.db.create_submission(mp_form_id, self.guild_id, user_mock.id, "EditorUser", "0", None, mp_answers)
+
+        inter_mp1 = MagicMock(spec=discord.Interaction)
+        inter_mp1.guild = self.mock_guild
+        inter_mp1.user = user_mock
+        inter_mp1.response = MagicMock()
+        inter_mp1.response.is_done.return_value = False
+        inter_mp1.response.send_modal = AsyncMock()
+        inter_mp1.response.send_message = AsyncMock()
+
+        await cog.handle_form_edit_submission_interaction(inter_mp1, mp_sub_id)
+        mp_modal_1: FormPageModal = inter_mp1.response.send_modal.call_args.args[0]
+        self.assertEqual(mp_modal_1.total_pages, 2)
+        self.assertEqual(mp_modal_1.inputs[mp_qids[0]].default, "Prev 1")
+        mp_modal_1.inputs[mp_qids[0]]._value = "Updated 1"
+
+        inter_mp1_submit = MagicMock(spec=discord.Interaction)
+        inter_mp1_submit.user = user_mock
+        inter_mp1_submit.guild = self.mock_guild
+        inter_mp1_submit.response = MagicMock()
+        inter_mp1_submit.response.is_done.return_value = False
+        inter_mp1_submit.response.send_message = AsyncMock()
+        await mp_modal_1.on_submit(inter_mp1_submit)
+
+        cont_view: FormMultiPageContinueView = inter_mp1_submit.response.send_message.call_args.kwargs["view"]
+        inter_cont = MagicMock(spec=discord.Interaction)
+        inter_cont.response = MagicMock()
+        inter_cont.response.is_done.return_value = False
+        inter_cont.response.send_modal = AsyncMock()
+        await cont_view.continue_page.callback(inter_cont)
+
+        mp_modal_2: FormPageModal = inter_cont.response.send_modal.call_args.args[0]
+        self.assertEqual(mp_modal_2.page, 2)
+        self.assertEqual(mp_modal_2.inputs[mp_qids[5]].default, "Prev 6")
+        mp_modal_2.inputs[mp_qids[5]]._value = "Updated 6"
+
+        inter_mp2_submit = MagicMock(spec=discord.Interaction)
+        inter_mp2_submit.user = user_mock
+        inter_mp2_submit.guild = self.mock_guild
+        inter_mp2_submit.response = MagicMock()
+        inter_mp2_submit.response.is_done.return_value = False
+        inter_mp2_submit.response.defer = AsyncMock(side_effect=lambda *a, **kw: setattr(inter_mp2_submit.response.is_done, "return_value", True))
+        inter_mp2_submit.response.send_message = AsyncMock()
+        inter_mp2_submit.followup = MagicMock()
+        inter_mp2_submit.followup.send = AsyncMock()
+        await mp_modal_2.on_submit(inter_mp2_submit)
+
+        mp_reloaded = await self.db.get_submission(mp_sub_id)
+        self.assertEqual(mp_reloaded["answers"][str(mp_qids[0])], "Updated 1")
+        self.assertEqual(mp_reloaded["answers"][str(mp_qids[5])], "Updated 6")
+        self.assertEqual(mp_reloaded["answers"][str(mp_qids[2])], "Prev 3")
+
+    async def test_26_unique_fields_duplicate_cancellation_and_notification(self):
+        """Test single & multiple unique field enforcement, cancellation notification, edit exclusion, and rejection release."""
+        form_id = await self.db.create_form(
+            guild_id=self.guild_id,
+            title="Event Registration",
+            dest_channel_id=self.dest_channel_id,
+            review_enabled=True,
+            allow_edit=True,
+            cooldown_seconds=0
+        )
+        q_name = await self.db.add_question(form_id, "Full Name", is_unique=False)
+        q_phone = await self.db.add_question(form_id, "Phone Number", is_unique=True)
+        q_nid = await self.db.add_question(form_id, "National ID", is_unique=True)
+        q_opt = await self.db.add_question(form_id, "Optional Referral", required=False, is_unique=True)
+
+        form = await self.db.get_form(self.guild_id, form_id)
+        questions = await self.db.get_questions(form_id)
+        cog = FormsCog(self.mock_bot)
+        cog.db = self.db
+
+        def make_user(uid, name):
+            u = MagicMock(spec=discord.User)
+            u.id = uid
+            u.name = name
+            u.discriminator = "0"
+            u.mention = f"<@{uid}>"
+            u.display_avatar.url = "https://example.com/u.png"
+            return u
+
+        def make_inter(u):
+            inter = MagicMock(spec=discord.Interaction)
+            inter.guild = self.mock_guild
+            inter.user = u
+            inter.response = MagicMock()
+            inter.response.is_done.return_value = False
+            inter.response.defer = AsyncMock(side_effect=lambda *a, **kw: setattr(inter.response.is_done, "return_value", True))
+            inter.response.send_message = AsyncMock()
+            inter.followup = MagicMock()
+            inter.followup.send = AsyncMock()
+            return inter
+
+        # 1. User 1 submits valid unique phone + NID (optional referral empty)
+        u1 = make_user(1001, "UserOne")
+        await cog.finalize_submission(make_inter(u1), form, {
+            str(q_name): "Alice",
+            str(q_phone): "01711111111",
+            str(q_nid): "NID-100",
+            str(q_opt): ""
+        })
+        self.assertEqual(len(await self.db.list_submissions(self.guild_id, form_id)), 1)
+
+        # 2. User 2 tries submitting same Phone Number (with whitespace) via FormPageModal -> cancelled + notified
+        u2 = make_user(1002, "UserTwo")
+        modal_u2 = FormPageModal(form=form, questions_chunk=questions, page=1, total_pages=1, cog=cog, draft_key=f"{form_id}:{u2.id}")
+        modal_u2.inputs[q_name]._value = "Bob"
+        modal_u2.inputs[q_phone]._value = "  01711111111  "
+        modal_u2.inputs[q_nid]._value = "NID-200"
+        modal_u2.inputs[q_opt]._value = ""
+
+        inter_u2_modal = make_inter(u2)
+        await modal_u2.on_submit(inter_u2_modal)
+        inter_u2_modal.response.send_message.assert_called_once()
+        notif_kwargs = inter_u2_modal.response.send_message.call_args.kwargs
+        self.assertTrue(notif_kwargs.get("ephemeral"))
+        notif_embed = notif_kwargs.get("embed")
+        self.assertIsNotNone(notif_embed)
+        self.assertIn("Cancelled", notif_embed.title)
+        self.assertTrue(any("Phone Number" in f.name for f in notif_embed.fields))
+        self.assertEqual(len(await self.db.list_submissions(self.guild_id, form_id)), 1)
+
+        # 3. User 2 tries atomic finalize_submission with new phone, empty optional referral, but duplicate NID (case-insensitive)
+        inter_u2_atomic = make_inter(u2)
+        await cog.finalize_submission(inter_u2_atomic, form, {
+            str(q_name): "Bob",
+            str(q_phone): "01722222222",
+            str(q_nid): "nid-100",
+            str(q_opt): ""
+        })
+        inter_u2_atomic.followup.send.assert_called_once()
+        atomic_embed = inter_u2_atomic.followup.send.call_args.kwargs.get("embed")
+        self.assertIsNotNone(atomic_embed)
+        self.assertTrue(any("National ID" in f.name for f in atomic_embed.fields))
+        self.assertEqual(len(await self.db.list_submissions(self.guild_id, form_id)), 1)
+
+        # 4. User 2 submits genuinely unique phone & NID (with empty optional field) -> succeeds!
+        await cog.finalize_submission(make_inter(u2), form, {
+            str(q_name): "Bob",
+            str(q_phone): "01722222222",
+            str(q_nid): "NID-200",
+            str(q_opt): ""
+        })
+        subs = await self.db.list_submissions(self.guild_id, form_id)
+        self.assertEqual(len(subs), 2)
+        u1_sub = [s for s in subs if s["user_id"] == u1.id][0]
+        u2_sub = [s for s in subs if s["user_id"] == u2.id][0]
+
+        # 5. User 1 edits their own submission keeping same Phone & NID -> succeeds (no self-collision)
+        await cog.finalize_edit_submission(make_inter(u1), form, u1_sub["id"], {
+            str(q_name): "Alice Rahman",
+            str(q_phone): "01711111111",
+            str(q_nid): "NID-100",
+            str(q_opt): ""
+        })
+        reloaded_u1 = await self.db.get_submission(u1_sub["id"])
+        self.assertEqual(reloaded_u1["answers"][str(q_name)], "Alice Rahman")
+
+        # 6. User 1 tries editing their phone to User 2's phone -> blocked & original kept
+        inter_u1_dup_edit = make_inter(u1)
+        await cog.finalize_edit_submission(inter_u1_dup_edit, form, u1_sub["id"], {
+            str(q_name): "Alice Rahman",
+            str(q_phone): "01722222222",
+            str(q_nid): "NID-100",
+            str(q_opt): ""
+        })
+        self.assertIn("Edit Cancelled", inter_u1_dup_edit.followup.send.call_args.args[0])
+        self.assertEqual((await self.db.get_submission(u1_sub["id"]))["answers"][str(q_phone)], "01711111111")
+
+        # 7. Rejecting User 2's submission releases '01722222222' & 'NID-200' for User 3
+        reviewer = MagicMock(spec=discord.User)
+        reviewer.id = 999
+        reviewer.name = "Mod"
+        self.mock_bot.fetch_user = AsyncMock(return_value=None)
+        await cog.process_rejection(None, u2_sub["id"], form, "Fake entry", reviewer_user=reviewer)
+
+        u3 = make_user(1003, "UserThree")
+        await cog.finalize_submission(make_inter(u3), form, {
+            str(q_name): "Charlie",
+            str(q_phone): "01722222222",
+            str(q_nid): "NID-200",
+            str(q_opt): ""
+        })
+        self.assertEqual(len(await self.db.list_submissions(self.guild_id, form_id)), 3)
+
+        # 8. Dashboard API persists allow_edit and is_unique flags
+        async with self.client.session_transaction() as sess:
+            sess["user_id"] = "Admin"
+            sess["role"] = "Administrator"
+        with patch.object(self.app, "discord_bot", self.mock_bot):
+            res_form = await self.client.post(f"/api/guild/{self.guild_id}/forms", json={
+                "title": "API Unique & Edit Form",
+                "dest_channel_id": self.dest_channel_id,
+                "allow_edit": False
+            })
+            self.assertEqual(res_form.status_code, 200)
+            api_form_id = (await res_form.get_json())["form_id"]
+            api_form = await self.db.get_form(self.guild_id, api_form_id)
+            self.assertEqual(api_form["allow_edit"], 0)
+
+            res_q = await self.client.post(f"/api/guild/{self.guild_id}/forms/{api_form_id}/questions", json={
+                "label": "Unique Email",
+                "is_unique": True
+            })
+            self.assertEqual(res_q.status_code, 200)
+            q_list = (await res_q.get_json())["questions"]
+            self.assertEqual(q_list[0]["is_unique"], 1)
 
 
 if __name__ == "__main__":

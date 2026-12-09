@@ -10,6 +10,7 @@ Features:
 - Complete slash commands suite under /form
 """
 
+import asyncio
 import io
 import re
 import time
@@ -183,6 +184,126 @@ class DynamicFormReviewButton(discord.ui.DynamicItem[discord.ui.Button], templat
                     pass
 
 
+class DynamicFormEditLatestButton(discord.ui.DynamicItem[discord.ui.Button], template=r"form:edit_latest:(?P<form_id>\d+)"):
+    """
+    Persistent Dynamic Button allowing users to edit their latest response on a form.
+    Pattern: form:edit_latest:<form_id>
+    """
+    def __init__(
+        self,
+        form_id: int,
+        label: str = "✏️ Edit My Response",
+        style: discord.ButtonStyle = discord.ButtonStyle.secondary,
+        disabled: bool = False
+    ):
+        super().__init__(
+            discord.ui.Button(
+                label=label,
+                style=style,
+                disabled=disabled,
+                custom_id=f"form:edit_latest:{form_id}"
+            )
+        )
+        self.form_id = form_id
+
+    @classmethod
+    async def from_custom_id(cls, interaction: discord.Interaction, item: discord.ui.Button, match: re.Match[str]):
+        form_id = int(match.group("form_id"))
+        return cls(form_id, label=item.label or "✏️ Edit My Response", style=item.style, disabled=item.disabled)
+
+    @property
+    def disabled(self) -> bool:
+        return getattr(self.item, "disabled", False)
+
+    @disabled.setter
+    def disabled(self, value: bool) -> None:
+        if hasattr(self.item, "disabled"):
+            self.item.disabled = value
+
+    @property
+    def label(self) -> Optional[str]:
+        return getattr(self.item, "label", None)
+
+    @property
+    def style(self) -> discord.ButtonStyle:
+        return getattr(self.item, "style", discord.ButtonStyle.secondary)
+
+    async def callback(self, interaction: discord.Interaction):
+        cog: Optional[FormsCog] = interaction.client.get_cog("FormsCog")  # type: ignore
+        if not cog:
+            await interaction.response.send_message("❌ Forms service is currently unavailable.", ephemeral=True)
+            return
+        try:
+            await cog.handle_form_edit_latest_interaction(interaction, self.form_id)
+        except Exception as e:
+            logger.exception("Error handling edit latest interaction for form #%s: %s", self.form_id, e)
+            if not interaction.response.is_done():
+                try:
+                    await interaction.response.send_message("❌ An unexpected error occurred while opening your submission.", ephemeral=True)
+                except Exception:
+                    pass
+
+
+class DynamicFormEditSubmissionButton(discord.ui.DynamicItem[discord.ui.Button], template=r"form:edit_sub:(?P<sub_id>\d+)"):
+    """
+    Persistent Dynamic Button for editing a specific submission ID.
+    Pattern: form:edit_sub:<sub_id>
+    """
+    def __init__(
+        self,
+        sub_id: int,
+        label: str = "✏️ Edit Submission",
+        style: discord.ButtonStyle = discord.ButtonStyle.secondary,
+        disabled: bool = False
+    ):
+        super().__init__(
+            discord.ui.Button(
+                label=label,
+                style=style,
+                disabled=disabled,
+                custom_id=f"form:edit_sub:{sub_id}"
+            )
+        )
+        self.sub_id = sub_id
+
+    @classmethod
+    async def from_custom_id(cls, interaction: discord.Interaction, item: discord.ui.Button, match: re.Match[str]):
+        sub_id = int(match.group("sub_id"))
+        return cls(sub_id, label=item.label or "✏️ Edit Submission", style=item.style, disabled=item.disabled)
+
+    @property
+    def disabled(self) -> bool:
+        return getattr(self.item, "disabled", False)
+
+    @disabled.setter
+    def disabled(self, value: bool) -> None:
+        if hasattr(self.item, "disabled"):
+            self.item.disabled = value
+
+    @property
+    def label(self) -> Optional[str]:
+        return getattr(self.item, "label", None)
+
+    @property
+    def style(self) -> discord.ButtonStyle:
+        return getattr(self.item, "style", discord.ButtonStyle.secondary)
+
+    async def callback(self, interaction: discord.Interaction):
+        cog: Optional[FormsCog] = interaction.client.get_cog("FormsCog")  # type: ignore
+        if not cog:
+            await interaction.response.send_message("❌ Forms service is currently unavailable.", ephemeral=True)
+            return
+        try:
+            await cog.handle_form_edit_submission_interaction(interaction, self.sub_id)
+        except Exception as e:
+            logger.exception("Error handling edit submission #%s: %s", self.sub_id, e)
+            if not interaction.response.is_done():
+                try:
+                    await interaction.response.send_message("❌ An unexpected error occurred while opening your submission.", ephemeral=True)
+                except Exception:
+                    pass
+
+
 # =============================================================================
 # Form Modals & Multi-Page View Components
 # =============================================================================
@@ -190,6 +311,7 @@ class DynamicFormReviewButton(discord.ui.DynamicItem[discord.ui.Button], templat
 class FormPageModal(discord.ui.Modal):
     """
     Dynamically generates modal fields (1 to 5) for a specific slice/page of questions.
+    Supports both new submissions and pre-filled edits (edit_sub_id).
     """
     def __init__(
         self,
@@ -198,15 +320,19 @@ class FormPageModal(discord.ui.Modal):
         page: int,
         total_pages: int,
         cog: "FormsCog",
-        draft_key: str
+        draft_key: str,
+        edit_sub_id: Optional[int] = None,
+        prefill_answers: Optional[Dict[str, Any]] = None,
     ):
         raw_title = str(form.get("title") or "Server Form")
+        prefix = "Edit: " if edit_sub_id is not None else ""
+        base_title = f"{prefix}{raw_title}"
         if total_pages > 1:
             suffix = f" (P.{page}/{total_pages})"
             max_prefix = max(10, 45 - len(suffix))
-            modal_title = f"{raw_title[:max_prefix]}{suffix}"
+            modal_title = f"{base_title[:max_prefix]}{suffix}"
         else:
-            modal_title = raw_title[:45]
+            modal_title = base_title[:45]
 
         super().__init__(title=modal_title[:45])
         self.form = form
@@ -215,6 +341,8 @@ class FormPageModal(discord.ui.Modal):
         self.total_pages = total_pages
         self.cog = cog
         self.draft_key = draft_key
+        self.edit_sub_id = edit_sub_id
+        self.prefill_answers = prefill_answers or {}
 
         self.inputs: Dict[int, discord.ui.TextInput] = {}
 
@@ -233,10 +361,16 @@ class FormPageModal(discord.ui.Modal):
             raw_ph = q.get("placeholder")
             placeholder = str(raw_ph)[:100].strip() if raw_ph else None
 
+            prev_val = self.prefill_answers.get(str(q["id"]))
+            if prev_val is None:
+                prev_val = self.prefill_answers.get(q["id"])
+            default_val = str(prev_val)[:max_l] if prev_val else None
+
             inp = discord.ui.TextInput(
                 label=label_text,
                 style=text_style,
                 placeholder=placeholder,
+                default=default_val,
                 required=bool(q.get("required", True)),
                 min_length=min_l if min_l > 0 else None,
                 max_length=max_l
@@ -251,12 +385,41 @@ class FormPageModal(discord.ui.Modal):
             for qid, inp in self.inputs.items():
                 chunk_answers[str(qid)] = inp.value.strip()
 
+            # Guard against expired or reset multi-page drafts on page 2+
+            if self.page > 1 and self.draft_key not in self.cog.drafts:
+                await interaction.response.send_message(
+                    "⌛ Your multi-page form session expired or was reset before completion. Please click **Fill Form** on the form panel to start again.",
+                    ephemeral=True
+                )
+                return
+
+            # Early per-page uniqueness check so user is notified immediately on duplicate fields
+            conflicts = await self.cog.db.find_duplicate_unique_fields(
+                self.form["id"],
+                self.questions_chunk,
+                chunk_answers,
+                exclude_sub_id=self.edit_sub_id,
+            )
+            if conflicts:
+                self.cog.drafts.pop(self.draft_key, None)
+                notif_embed = build_duplicate_notification_embed(
+                    self.form, conflicts, is_edit=self.edit_sub_id is not None
+                )
+                await interaction.response.send_message(
+                    content="⚠️ **Submission Cancelled:** Duplicate value detected on a unique field.",
+                    embed=notif_embed,
+                    ephemeral=True
+                )
+                return
+
             # Update draft
             existing_draft = self.cog.drafts.get(self.draft_key, {
-                "answers": {},
+                "answers": dict(self.prefill_answers) if self.edit_sub_id is not None else {},
                 "timestamp": time.time(),
                 "form_id": self.form["id"],
-                "user_id": interaction.user.id
+                "user_id": interaction.user.id,
+                "edit_sub_id": self.edit_sub_id,
+                "prefill_answers": dict(self.prefill_answers),
             })
             existing_draft["answers"].update(chunk_answers)
             existing_draft["timestamp"] = time.time()
@@ -269,7 +432,9 @@ class FormPageModal(discord.ui.Modal):
                     next_page=self.page + 1,
                     total_pages=self.total_pages,
                     draft_key=self.draft_key,
-                    cog=self.cog
+                    cog=self.cog,
+                    edit_sub_id=self.edit_sub_id,
+                    prefill_answers=existing_draft.get("prefill_answers"),
                 )
                 await interaction.response.send_message(
                     f"✅ **Page {self.page} of {self.total_pages} saved!**\n"
@@ -281,7 +446,10 @@ class FormPageModal(discord.ui.Modal):
                 # Final page submitted!
                 final_answers = existing_draft["answers"]
                 self.cog.drafts.pop(self.draft_key, None)
-                await self.cog.finalize_submission(interaction, self.form, final_answers)
+                if self.edit_sub_id is not None:
+                    await self.cog.finalize_edit_submission(interaction, self.form, self.edit_sub_id, final_answers)
+                else:
+                    await self.cog.finalize_submission(interaction, self.form, final_answers)
         except Exception as e:
             logger.exception("Error in FormPageModal.on_submit for form #%s: %s", self.form.get("id"), e)
             if not interaction.response.is_done():
@@ -299,7 +467,9 @@ class FormMultiPageContinueView(discord.ui.View):
         next_page: int,
         total_pages: int,
         draft_key: str,
-        cog: "FormsCog"
+        cog: "FormsCog",
+        edit_sub_id: Optional[int] = None,
+        prefill_answers: Optional[Dict[str, Any]] = None,
     ):
         super().__init__(timeout=600)  # 10 minute timeout
         self.form = form
@@ -307,10 +477,19 @@ class FormMultiPageContinueView(discord.ui.View):
         self.total_pages = total_pages
         self.draft_key = draft_key
         self.cog = cog
+        self.edit_sub_id = edit_sub_id
+        self.prefill_answers = prefill_answers or {}
 
     @discord.ui.button(label="Continue to Next Page ➡️", style=discord.ButtonStyle.primary)
     async def continue_page(self, interaction: discord.Interaction, button: discord.ui.Button):
         try:
+            if self.draft_key not in self.cog.drafts:
+                await interaction.response.edit_message(
+                    content="⌛ Your multi-page form session expired or was reset. Please click **Fill Form** on the form panel to start again.",
+                    view=None
+                )
+                return
+
             # Retrieve all questions for this form
             questions = await self.cog.get_form_questions_fast(self.form["id"])
             chunk_size = 5
@@ -321,13 +500,16 @@ class FormMultiPageContinueView(discord.ui.View):
                 await interaction.response.send_message("❌ Form questions could not be retrieved.", ephemeral=True)
                 return
 
+            current_total_pages = max(1, (len(questions) + chunk_size - 1) // chunk_size)
             modal = FormPageModal(
                 form=self.form,
                 questions_chunk=chunk,
                 page=self.next_page,
-                total_pages=self.total_pages,
+                total_pages=current_total_pages,
                 cog=self.cog,
-                draft_key=self.draft_key
+                draft_key=self.draft_key,
+                edit_sub_id=self.edit_sub_id,
+                prefill_answers=self.prefill_answers,
             )
             await interaction.response.send_modal(modal)
         except Exception as e:
@@ -345,6 +527,48 @@ class FormMultiPageContinueView(discord.ui.View):
             content="🗑️ Your draft has been cleared. You can click **Fill Form** on the public panel to start again.",
             view=None
         )
+
+
+class EditSubmissionSelect(discord.ui.Select):
+    """Select menu allowing users with multiple editable submissions to pick which one to edit."""
+    def __init__(self, form: Dict[str, Any], submissions: List[Dict[str, Any]], cog: "FormsCog"):
+        self.form = form
+        self.submissions_by_id = {sub["id"]: sub for sub in submissions}
+        self.cog = cog
+
+        options = []
+        for sub in submissions[:25]:
+            created = str(sub.get("created_at") or "")[:19]
+            edits = int(sub.get("edit_count") or 0)
+            edit_tag = f" • Edited {edits}x" if edits > 0 else ""
+            desc = f"Submitted: {created}{edit_tag}"[:100]
+            options.append(discord.SelectOption(
+                label=f"Submission #{sub['id']}"[:100],
+                value=str(sub["id"]),
+                description=desc or "Click to edit this submission",
+            ))
+
+        super().__init__(
+            placeholder="Choose a submission to edit...",
+            min_values=1,
+            max_values=1,
+            options=options
+        )
+
+    async def callback(self, interaction: discord.Interaction):
+        sub_id = int(self.values[0])
+        sub = self.submissions_by_id.get(sub_id)
+        if not sub:
+            await interaction.response.send_message("❌ Selected submission could not be found.", ephemeral=True)
+            return
+        await self.cog.launch_edit_modal(interaction, self.form, sub)
+
+
+class EditSubmissionSelectView(discord.ui.View):
+    """Ephemeral view holding the submission picker dropdown."""
+    def __init__(self, form: Dict[str, Any], submissions: List[Dict[str, Any]], cog: "FormsCog"):
+        super().__init__(timeout=300)
+        self.add_item(EditSubmissionSelect(form, submissions, cog))
 
 
 # =============================================================================
@@ -421,6 +645,39 @@ def build_review_view(sub_id: int, disabled: bool = False) -> discord.ui.View:
     return view
 
 
+def is_form_edit_allowed(form: Dict[str, Any]) -> bool:
+    """Returns True if users are allowed to re-edit their submissions for this form."""
+    val = form.get("allow_edit")
+    return True if val is None else bool(val)
+
+
+def build_duplicate_notification_embed(
+    form: Dict[str, Any],
+    conflicts: List[Dict[str, Any]],
+    is_edit: bool = False,
+) -> discord.Embed:
+    """Builds the cancellation notification embed shown when unique field validation fails."""
+    action_label = "Submission Update" if is_edit else "Form Submission"
+    embed = discord.Embed(
+        title=f"❌ {action_label} Cancelled — Duplicate Entry",
+        description=(
+            f"Your submission for **{form.get('title', 'Server Form')}** was cancelled because "
+            "one or more unique fields already match an existing submission."
+        ),
+        color=0xEF4444,
+        timestamp=datetime.now(timezone.utc),
+    )
+    for c in conflicts[:10]:
+        val_preview = str(c.get("value") or "")[:100]
+        embed.add_field(
+            name=f"🔒 {c.get('label', 'Unique Field')}",
+            value=f"Value `{val_preview}` has already been submitted by another entry.",
+            inline=False,
+        )
+    embed.set_footer(text="Please retry with unique values.")
+    return embed
+
+
 def build_panel_embed_and_view(form: Dict[str, Any]) -> Tuple[discord.Embed, discord.ui.View]:
     """
     Builds the public Discord embed and action button representing the form's lifecycle state.
@@ -470,6 +727,8 @@ def build_panel_embed_and_view(form: Dict[str, Any]) -> Tuple[discord.Embed, dis
         )
         embed.set_footer(text=f"Form ID: #{form['id']} • Active")
         view.add_item(DynamicFormOpenButton(form["id"], label="📝 Fill Form", style=discord.ButtonStyle.primary, disabled=False))
+        if is_form_edit_allowed(form):
+            view.add_item(DynamicFormEditLatestButton(form["id"], label="✏️ Edit My Response", style=discord.ButtonStyle.secondary, disabled=False))
 
     else:  # closed
         embed = discord.Embed(
@@ -481,6 +740,38 @@ def build_panel_embed_and_view(form: Dict[str, Any]) -> Tuple[discord.Embed, dis
         view.add_item(DynamicFormOpenButton(form["id"], label="🔒 Form Closed", style=discord.ButtonStyle.secondary, disabled=True))
 
     return embed, view
+
+
+def build_paginated_embeds(
+    title: str,
+    continued_title: str,
+    color: int,
+    fields: List[Tuple[str, str, bool]],
+    description: Optional[str] = None,
+    max_fields: int = 25,
+    max_chars: int = 5500,
+) -> List[discord.Embed]:
+    """Splits embed fields across continuation embeds within Discord's 25-field and 6000-char limits."""
+    embeds: List[discord.Embed] = []
+    curr = discord.Embed(title=title[:256], description=description, color=color)
+    embeds.append(curr)
+    field_count = 0
+    char_count = len(curr.title or "") + len(description or "")
+
+    for name, value, inline in fields:
+        safe_name = str(name)[:256] or "\u200b"
+        safe_val = str(value)[:1024] or "\u200b"
+        entry_len = len(safe_name) + len(safe_val)
+        if field_count >= max_fields or (field_count > 0 and char_count + entry_len > max_chars):
+            curr = discord.Embed(title=continued_title[:256], color=color)
+            embeds.append(curr)
+            field_count = 0
+            char_count = len(curr.title or "")
+        curr.add_field(name=safe_name, value=safe_val, inline=inline)
+        field_count += 1
+        char_count += entry_len
+
+    return embeds
 
 
 # =============================================================================
@@ -531,7 +822,12 @@ class FormsCog(commands.Cog):
     async def cog_load(self):
         """Initializes database, registers persistent dynamic items, and starts lifecycle task."""
         await self.db.init_db()
-        self.bot.add_dynamic_items(DynamicFormOpenButton, DynamicFormReviewButton)
+        self.bot.add_dynamic_items(
+            DynamicFormOpenButton,
+            DynamicFormReviewButton,
+            DynamicFormEditLatestButton,
+            DynamicFormEditSubmissionButton,
+        )
         if not self.forms_lifecycle_task.is_running():
             self.forms_lifecycle_task.start()
         logger.info("[OK] FormsCog loaded, dynamic items registered, and 30s lifecycle task started.")
@@ -581,6 +877,7 @@ class FormsCog(commands.Cog):
         try:
             due_opens = await self.db.get_due_open_forms(now_int)
             for form in due_opens:
+                self.invalidate_cache(form["id"])
                 await self.refresh_panel_message(form)
                 await self.db.mark_open_panel_synced(form["id"])
         except Exception as e:
@@ -590,8 +887,9 @@ class FormsCog(commands.Cog):
         try:
             due_closes = await self.db.get_due_close_forms(now_int)
             for form in due_closes:
-                # Mark form closed in DB
+                # Mark form closed in DB and invalidate cached copy immediately
                 await self.db.set_form_closed(form["guild_id"], form["id"], is_closed=True)
+                self.invalidate_cache(form["id"])
                 form["is_closed"] = 1
                 await self.refresh_panel_message(form)
 
@@ -631,11 +929,106 @@ class FormsCog(commands.Cog):
             await msg.edit(embed=embed, view=view)
             return True
         except discord.NotFound:
-            # Message was deleted
+            # Message was deleted in Discord; clear stale panel_message_id so dashboard reflects true state
+            try:
+                await self.db.update_form(form["guild_id"], form["id"], panel_message_id=None)
+                self.invalidate_cache(form["id"])
+            except Exception:
+                pass
             return False
         except Exception as e:
             logger.warning("Could not refresh panel message #%s: %s", message_id, e)
             return False
+
+    async def unpublish_panel_message(
+        self,
+        guild_id: int,
+        channel_id: Optional[int],
+        message_id: Optional[int],
+    ) -> bool:
+        """Deletes a published Discord panel message if it still exists."""
+        if not channel_id or not message_id:
+            return False
+        guild = self.bot.get_guild(guild_id)
+        if not guild:
+            return False
+        ch = await self._resolve_guild_channel(guild, channel_id)
+        if not ch or not hasattr(ch, "fetch_message"):
+            return False
+        try:
+            msg = await ch.fetch_message(message_id)
+            await msg.delete()
+            return True
+        except discord.NotFound:
+            return True
+        except Exception as e:
+            logger.warning("Could not delete panel message #%s in channel #%s: %s", message_id, channel_id, e)
+            return False
+
+    async def move_or_publish_panel(
+        self,
+        form: Dict[str, Any],
+        target_channel_id: int,
+        old_channel_id: Optional[int] = None,
+        old_message_id: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """
+        Publishes a form panel to target_channel_id, or moves/updates an existing panel cleanly:
+        - Same channel: edits existing message in-place (re-posts if manually deleted).
+        - Different channel: deletes old message from old_channel_id, posts in target_channel_id, and updates DB.
+        """
+        guild_id = form["guild_id"]
+        form_id = form["id"]
+        guild = self.bot.get_guild(guild_id)
+        if not guild:
+            return {"success": False, "error": "Guild not connected"}
+
+        target_ch = await self._resolve_guild_channel(guild, target_channel_id)
+        if not target_ch or not hasattr(target_ch, "send"):
+            return {"success": False, "error": "Target channel not found in this guild"}
+
+        channel_changed = bool(old_message_id and old_channel_id and old_channel_id != target_channel_id)
+
+        questions = await self.db.get_questions(form_id)
+        if not questions:
+            if channel_changed:
+                await self.unpublish_panel_message(guild_id, old_channel_id, old_message_id)
+                await self.db.update_form(guild_id, form_id, panel_message_id=None)
+                self.invalidate_cache(form_id)
+            return {"success": False, "error": "Cannot publish form without any questions. Add questions first."}
+
+        embed, view = build_panel_embed_and_view(form)
+        msg = None
+
+        if old_message_id and not channel_changed and (old_channel_id == target_channel_id or old_channel_id is None):
+            if hasattr(target_ch, "fetch_message"):
+                try:
+                    existing_msg = await target_ch.fetch_message(old_message_id)
+                    await existing_msg.edit(embed=embed, view=view)
+                    msg = existing_msg
+                except (discord.NotFound, discord.HTTPException):
+                    msg = None
+
+        if channel_changed:
+            await self.unpublish_panel_message(guild_id, old_channel_id, old_message_id)
+
+        if not msg:
+            try:
+                msg = await target_ch.send(embed=embed, view=view)
+            except Exception as e:
+                if channel_changed:
+                    await self.db.update_form(guild_id, form_id, panel_message_id=None)
+                    self.invalidate_cache(form_id)
+                return {"success": False, "error": f"Failed to send panel message: {e}"}
+
+        await self.db.update_panel_message(form_id, target_ch.id, msg.id)
+        self.invalidate_cache(form_id)
+        return {
+            "success": True,
+            "channel_name": getattr(target_ch, "name", str(target_ch.id)),
+            "message_id": str(msg.id),
+            "jump_url": getattr(msg, "jump_url", ""),
+        }
 
     async def send_closed_report(self, form: Dict[str, Any]):
         """Generates and delivers the final CSV report to dest_channel_id when a timed form expires."""
@@ -667,8 +1060,135 @@ class FormsCog(commands.Cog):
         except Exception as e:
             logger.error("Failed to send closed form report for Form #%d: %s", form["id"], e)
 
+    async def _resolve_guild_channel(self, guild: discord.Guild, channel_id: Optional[int]):
+        """Resolves a guild channel from cache with fetch_channel fallback."""
+        if not channel_id:
+            return None
+        ch = guild.get_channel(channel_id)
+        if not ch and hasattr(guild, "fetch_channel"):
+            try:
+                ch = await guild.fetch_channel(channel_id)
+            except Exception:
+                ch = None
+        return ch
+
+    async def _send_interaction_reply(
+        self,
+        interaction: Optional[discord.Interaction],
+        message: str,
+        view: Optional[discord.ui.View] = None,
+        embed: Optional[discord.Embed] = None,
+    ) -> None:
+        """Sends an ephemeral interaction reply safely whether deferred or not."""
+        if interaction is None:
+            return
+        kwargs: Dict[str, Any] = {"ephemeral": True}
+        if view is not None:
+            kwargs["view"] = view
+        if embed is not None:
+            kwargs["embed"] = embed
+        if interaction.response.is_done():
+            await interaction.followup.send(message, **kwargs)
+        else:
+            await interaction.response.send_message(message, **kwargs)
+
+    async def _get_form_and_questions_cached(self, form_id: int) -> Tuple[Optional[Dict[str, Any]], List[Dict[str, Any]]]:
+        """Fetches form metadata and questions with a 30-second in-memory cache."""
+        now = int(time.time())
+        cached_data = self._form_cache.get(form_id)
+        if cached_data and (now - cached_data.get("timestamp", 0)) < 30:
+            return cached_data["form"], cached_data["questions"]
+
+        form = await self.db.get_form_any(form_id)
+        if form:
+            questions = await self.db.get_questions(form_id)
+            self._form_cache[form_id] = {
+                "form": form,
+                "questions": questions,
+                "timestamp": now,
+            }
+            return form, questions
+        return None, []
+
+    def _validate_form_open_state(self, form: Optional[Dict[str, Any]], guild_id: int) -> Optional[str]:
+        """Returns an ephemeral error message if the form is missing, cross-guild, closed, or outside schedule."""
+        if not form:
+            return "❌ This form no longer exists."
+        if form["guild_id"] != guild_id:
+            return "❌ Access denied: Form does not belong to this server."
+        if bool(form.get("is_closed", False)) or not bool(form.get("is_enabled", True)):
+            return "🔒 This form is currently closed to new submissions."
+        now = int(time.time())
+        opens_at = form.get("opens_at")
+        if opens_at and now < opens_at:
+            return f"⏳ This form is not open yet. It opens <t:{opens_at}:R> (<t:{opens_at}:F>)."
+        closes_at = form.get("closes_at")
+        if closes_at and now >= closes_at:
+            return f"🔒 This form closed <t:{closes_at}:R>."
+        return None
+
+    def _build_submission_embeds(
+        self,
+        form: Dict[str, Any],
+        questions: List[Dict[str, Any]],
+        sub_id: int,
+        user: Any,
+        answers: Dict[str, Any],
+        review_enabled: bool,
+        edit_count: int = 0,
+    ) -> List[discord.Embed]:
+        """Builds destination channel embed(s) for a new or edited submission."""
+        embed_color = 0xF59E0B if review_enabled else 0x10B981
+        status_text = "⏳ Pending Review" if review_enabled else "✅ Submitted"
+        title_prefix = "✏️ Edited Submission" if edit_count > 0 else "📋 New Submission"
+
+        embeds: List[discord.Embed] = []
+        first_embed = discord.Embed(
+            title=f"{title_prefix}: {form['title']} (ID: #{sub_id})",
+            color=embed_color,
+            timestamp=datetime.now(timezone.utc)
+        )
+        avatar_url = str(user.display_avatar.url) if getattr(user, "display_avatar", None) else None
+        first_embed.set_author(name=f"{user.name} ({user.id})", icon_url=avatar_url)
+        first_embed.add_field(name="Status", value=f"**{status_text}**", inline=True)
+        first_embed.add_field(name="Submitter", value=f"{getattr(user, 'mention', user.name)}", inline=True)
+
+        curr_embed = first_embed
+        embeds.append(curr_embed)
+        current_field_count = 2
+        current_chars = len(curr_embed.title or "") + len(str(user.name)) + len(status_text) + len(str(getattr(user, "mention", user.name))) + 50
+
+        for idx, q in enumerate(questions, start=1):
+            ans = answers.get(str(q["id"]))
+            if ans is None:
+                ans = answers.get(q["id"])
+            if not ans:
+                ans = "*[No answer provided]*"
+            safe_ans = str(ans)[:1000] if ans else "*[Empty]*"
+            field_name = f"Q{idx}: {q['label'][:45]}"
+            field_len = len(field_name) + len(safe_ans)
+
+            if current_field_count >= 23 or (current_chars + field_len > 5500):
+                curr_embed = discord.Embed(
+                    title=f"📋 Submission #{sub_id} (Continued)",
+                    color=embed_color
+                )
+                embeds.append(curr_embed)
+                current_field_count = 0
+                current_chars = len(curr_embed.title or "")
+
+            curr_embed.add_field(name=field_name, value=safe_ans, inline=False)
+            current_field_count += 1
+            current_chars += field_len
+
+        footer_text = f"Form #{form['id']} • Submission #{sub_id}"
+        if edit_count > 0:
+            footer_text += f" • Edited {edit_count}x"
+        embeds[-1].set_footer(text=footer_text)
+        return embeds
+
     # =========================================================================
-    # User Interaction Handlers (Modal Launch & Multi-Page)
+    # User Interaction Handlers (Modal Launch, Multi-Page & Re-Edit)
     # =========================================================================
 
     async def handle_form_open_interaction(self, interaction: discord.Interaction, form_id: int):
@@ -689,60 +1209,46 @@ class FormsCog(commands.Cog):
                 await interaction.response.send_message("⏳ Opening form, please wait a moment...", ephemeral=True)
             return
 
-        # 2. Fast Cache Lookup for Form & Questions (High Concurrency Protection)
-        cached_data = self._form_cache.get(form_id)
-        if cached_data and (now - cached_data.get("timestamp", 0)) < 30:
-            form = cached_data["form"]
-            questions = cached_data["questions"]
-        else:
-            form = await self.db.get_form_any(form_id)
-            if form:
-                questions = await self.db.get_questions(form_id)
-                self._form_cache[form_id] = {
-                    "form": form,
-                    "questions": questions,
-                    "timestamp": now
-                }
-            else:
-                questions = []
-
-        if not form:
-            await interaction.response.send_message("❌ This form no longer exists.", ephemeral=True)
+        # 2. Fast Cache Lookup & State Validation
+        form, questions = await self._get_form_and_questions_cached(form_id)
+        err = self._validate_form_open_state(form, guild.id)
+        if err:
+            await interaction.response.send_message(err, ephemeral=True)
             return
+        assert form is not None
 
-        # Guild isolation guard
-        if form["guild_id"] != guild.id:
-            await interaction.response.send_message("❌ Access denied: Form does not belong to this server.", ephemeral=True)
-            return
-
-        # 3. State & Timing Guards
-        if bool(form.get("is_closed", False)) or not bool(form.get("is_enabled", True)):
-            await interaction.response.send_message("🔒 This form is currently closed to new submissions.", ephemeral=True)
-            return
-
-        opens_at = form.get("opens_at")
-        if opens_at and now < opens_at:
-            await interaction.response.send_message(f"⏳ This form is not open yet. It opens <t:{opens_at}:R> (<t:{opens_at}:F>).", ephemeral=True)
-            return
-
-        closes_at = form.get("closes_at")
-        if closes_at and now >= closes_at:
-            await interaction.response.send_message(f"🔒 This form closed <t:{closes_at}:R>.", ephemeral=True)
-            return
-
-        # 4. Check Submission Cooldown Guard (Only applied if user has already submitted previously)
+        # 3. Check Submission Cooldown Guard (in-memory with DB fallback across restarts)
         cooldown = form.get("cooldown_seconds") or 0
-        last_submission = self.cooldowns.get(debounce_key, 0)
-        if cooldown > 0 and last_submission > 0 and (now - last_submission) < cooldown:
-            remaining = int(cooldown - (now - last_submission))
-            await interaction.response.send_message(f"⏳ You recently submitted this form. Please wait **{remaining}s** before submitting again.", ephemeral=True)
-            return
+        if cooldown > 0:
+            last_submission = self.cooldowns.get(debounce_key, 0.0)
+            if last_submission == 0.0:
+                last_dt = await self.db.get_last_user_submission_time(form_id, user.id)
+                if last_dt is not None:
+                    last_submission = last_dt.timestamp()
+                    self.cooldowns[debounce_key] = last_submission
+            elapsed = time.time() - last_submission
+            if last_submission > 0 and elapsed < cooldown:
+                remaining = max(1, int(cooldown - elapsed))
+                await interaction.response.send_message(f"⏳ You recently submitted this form. Please wait **{remaining}s** before submitting again.", ephemeral=True)
+                return
 
-        # 5. Max Submissions Per User Guard
+        # 4. Max Submissions Per User Guard (offer Edit shortcut if allow_edit enabled)
         max_subs = form.get("max_submissions_per_user") or 0
         if max_subs > 0:
             count = await self.db.count_user_submissions(form_id, user.id)
             if count >= max_subs:
+                if is_form_edit_allowed(form):
+                    editable = await self.db.get_user_editable_submissions(form_id, user.id, guild.id)
+                    if editable:
+                        edit_view = discord.ui.View(timeout=300)
+                        edit_view.add_item(DynamicFormEditLatestButton(form_id, label="✏️ Edit My Response", style=discord.ButtonStyle.primary))
+                        await interaction.response.send_message(
+                            f"❌ You have reached the maximum allowed submissions for this form ({max_subs}).\n"
+                            "You can click **✏️ Edit My Response** below to update your existing submission.",
+                            view=edit_view,
+                            ephemeral=True
+                        )
+                        return
                 await interaction.response.send_message(f"❌ You have reached the maximum allowed submissions for this form ({max_subs}).", ephemeral=True)
                 return
 
@@ -753,7 +1259,7 @@ class FormsCog(commands.Cog):
         # Record open debounce timestamp
         self.open_debounce[debounce_key] = now
 
-        # 6. Modal chunking (1-5 questions vs 6+ chained multi-page)
+        # 5. Modal chunking (1-5 questions vs 6+ chained multi-page)
         chunk_size = 5
         total_questions = len(questions)
         total_pages = (total_questions + chunk_size - 1) // chunk_size
@@ -770,8 +1276,121 @@ class FormsCog(commands.Cog):
         )
         await interaction.response.send_modal(modal)
 
+    async def handle_form_edit_latest_interaction(self, interaction: discord.Interaction, form_id: int):
+        """Triggered when a user clicks 'Edit My Response' on the panel or max-submissions notice."""
+        guild = interaction.guild
+        user = interaction.user
+        if not guild:
+            await interaction.response.send_message("❌ Forms can only be edited within a server.", ephemeral=True)
+            return
+
+        form, questions = await self._get_form_and_questions_cached(form_id)
+        err = self._validate_form_open_state(form, guild.id)
+        if err:
+            await interaction.response.send_message(err, ephemeral=True)
+            return
+        assert form is not None
+
+        if not is_form_edit_allowed(form):
+            await interaction.response.send_message("🔒 Submission editing is disabled for this form.", ephemeral=True)
+            return
+
+        if not questions:
+            await interaction.response.send_message("⚠️ This form has no questions configured.", ephemeral=True)
+            return
+
+        editable_subs = await self.db.get_user_editable_submissions(form_id, user.id, guild.id)
+        if not editable_subs:
+            total_count = await self.db.count_user_submissions(form_id, user.id)
+            if total_count > 0:
+                await interaction.response.send_message(
+                    "ℹ️ Your submission(s) for this form have already been reviewed (approved/rejected) and can no longer be edited.",
+                    ephemeral=True
+                )
+            else:
+                await interaction.response.send_message(
+                    "ℹ️ You haven't submitted this form yet. Click **📝 Fill Form** to create a submission first.",
+                    ephemeral=True
+                )
+            return
+
+        if len(editable_subs) == 1:
+            await self.launch_edit_modal(interaction, form, editable_subs[0], questions=questions)
+            return
+
+        view = EditSubmissionSelectView(form, editable_subs, self)
+        await interaction.response.send_message(
+            f"✏️ You have **{len(editable_subs)}** editable submissions for **{form['title']}**. Choose which one to update:",
+            view=view,
+            ephemeral=True
+        )
+
+    async def handle_form_edit_submission_interaction(self, interaction: discord.Interaction, sub_id: int):
+        """Triggered when a user clicks 'Edit Submission' for a specific submission ID."""
+        guild = interaction.guild
+        user = interaction.user
+        if not guild:
+            await interaction.response.send_message("❌ Forms can only be edited within a server.", ephemeral=True)
+            return
+
+        sub = await self.db.get_submission(sub_id, guild_id=guild.id)
+        if not sub or sub["user_id"] != user.id:
+            await interaction.response.send_message("❌ Submission not found or you do not have permission to edit it.", ephemeral=True)
+            return
+
+        if sub.get("status") not in ("submitted", "pending"):
+            await interaction.response.send_message(
+                f"ℹ️ This submission has already been **{str(sub.get('status')).upper()}** and can no longer be edited.",
+                ephemeral=True
+            )
+            return
+
+        form, questions = await self._get_form_and_questions_cached(sub["form_id"])
+        err = self._validate_form_open_state(form, guild.id)
+        if err:
+            await interaction.response.send_message(err, ephemeral=True)
+            return
+        assert form is not None
+
+        if not is_form_edit_allowed(form):
+            await interaction.response.send_message("🔒 Submission editing is disabled for this form.", ephemeral=True)
+            return
+
+        await self.launch_edit_modal(interaction, form, sub, questions=questions)
+
+    async def launch_edit_modal(
+        self,
+        interaction: discord.Interaction,
+        form: Dict[str, Any],
+        sub: Dict[str, Any],
+        questions: Optional[List[Dict[str, Any]]] = None,
+    ):
+        """Launches a pre-filled FormPageModal (page 1) to edit an existing submission."""
+        if questions is None:
+            questions = await self.get_form_questions_fast(form["id"])
+        if not questions:
+            await interaction.response.send_message("⚠️ This form has no questions configured.", ephemeral=True)
+            return
+
+        chunk_size = 5
+        total_pages = (len(questions) + chunk_size - 1) // chunk_size
+        draft_key = f"edit:{sub['id']}:{interaction.user.id}"
+        self.drafts.pop(draft_key, None)
+
+        modal = FormPageModal(
+            form=form,
+            questions_chunk=questions[0:chunk_size],
+            page=1,
+            total_pages=total_pages,
+            cog=self,
+            draft_key=draft_key,
+            edit_sub_id=sub["id"],
+            prefill_answers=sub.get("answers") or {},
+        )
+        await interaction.response.send_modal(modal)
+
     async def finalize_submission(self, interaction: discord.Interaction, form: Dict[str, Any], answers: Dict[str, Any]):
-        """Processes final submission, inserts DB record, and posts destination embed."""
+        """Processes final submission, atomically enforces unique fields, inserts DB record, and posts destination embed."""
         if interaction is not None and not interaction.response.is_done():
             await interaction.response.defer(ephemeral=True)
 
@@ -780,15 +1399,11 @@ class FormsCog(commands.Cog):
         if not guild:
             return
 
-        now = int(time.time())
-        # Record submission cooldown upon actual final submission!
-        self.cooldowns[(form["id"], user.id)] = now
-
         review_enabled = bool(form.get("review_enabled", False))
         status = "pending" if review_enabled else "submitted"
 
-        # Insert submission record into database
-        sub_id = await self.db.create_submission(
+        # Atomically validate unique fields and insert submission record into database
+        sub_id, conflicts = await self.db.create_submission_atomic(
             form_id=form["id"],
             guild_id=guild.id,
             user_id=user.id,
@@ -799,59 +1414,33 @@ class FormsCog(commands.Cog):
             status=status
         )
 
+        if conflicts or sub_id is None:
+            notif_embed = build_duplicate_notification_embed(form, conflicts, is_edit=False)
+            await self._send_interaction_reply(
+                interaction,
+                "⚠️ **Submission Cancelled:** Duplicate value detected on a unique field.",
+                embed=notif_embed,
+            )
+            return
+
+        # Record submission cooldown only after submission succeeds!
+        self.cooldowns[(form["id"], user.id)] = time.time()
+
         # Build destination channel embed
         dest_ch_id = form.get("dest_channel_id")
-        dest_channel = guild.get_channel(dest_ch_id)
-        if not dest_channel:
-            try:
-                dest_channel = await guild.fetch_channel(dest_ch_id)
-            except Exception:
-                dest_channel = None
+        dest_channel = await self._resolve_guild_channel(guild, dest_ch_id)
 
         if dest_channel and hasattr(dest_channel, "send"):
             questions = await self.db.get_questions(form["id"])
-
-            embed_color = 0xF59E0B if review_enabled else 0x10B981  # Amber if pending review, Green if direct
-            status_text = "⏳ Pending Review" if review_enabled else "✅ Submitted"
-
-            embeds = []
-            first_embed = discord.Embed(
-                title=f"📋 New Submission: {form['title']} (ID: #{sub_id})",
-                color=embed_color,
-                timestamp=datetime.now(timezone.utc)
+            embeds = self._build_submission_embeds(
+                form=form,
+                questions=questions,
+                sub_id=sub_id,
+                user=user,
+                answers=answers,
+                review_enabled=review_enabled,
+                edit_count=0,
             )
-            first_embed.set_author(name=f"{user.name} ({user.id})", icon_url=user.display_avatar.url)
-            first_embed.add_field(name="Status", value=f"**{status_text}**", inline=True)
-            first_embed.add_field(name="Submitter", value=f"{user.mention}", inline=True)
-
-            curr_embed = first_embed
-            embeds.append(curr_embed)
-            current_field_count = 2
-            current_chars = len(curr_embed.title or "") + len(user.name) + len(status_text) + len(user.mention) + 50
-
-            # Add question & answer fields with overflow protection (<=23 fields, <=5500 chars per embed)
-            for idx, q in enumerate(questions, start=1):
-                ans = answers.get(str(q["id"])) or answers.get(q["id"]) or "*[No answer provided]*"
-                safe_ans = str(ans)[:1000] if ans else "*[Empty]*"
-                field_name = f"Q{idx}: {q['label'][:45]}"
-                field_len = len(field_name) + len(safe_ans)
-
-                if current_field_count >= 23 or (current_chars + field_len > 5500):
-                    curr_embed = discord.Embed(
-                        title=f"📋 Submission #{sub_id} (Continued)",
-                        color=embed_color
-                    )
-                    embeds.append(curr_embed)
-                    current_field_count = 0
-                    current_chars = len(curr_embed.title or "")
-
-                curr_embed.add_field(name=field_name, value=safe_ans, inline=False)
-                current_field_count += 1
-                current_chars += field_len
-
-            embeds[-1].set_footer(text=f"Form #{form['id']} • Submission #{sub_id}")
-
-            # Attach review view if review system enabled, otherwise view=None
             review_view = build_review_view(sub_id) if review_enabled else None
 
             try:
@@ -866,17 +1455,113 @@ class FormsCog(commands.Cog):
             except Exception as e:
                 logger.error("Failed to post submission to dest_channel #%s: %s", dest_ch_id, e)
 
-        # Reply to user
+        # Reply to user (attach Edit Submission button when allow_edit is enabled)
         if review_enabled:
-            reply_msg = f"🎉 **Thank you!** Your submission for **{form['title']}** has been received and is pending staff review."
+            reply_msg = f"🎉 **Thank you!** Your submission (`#{sub_id}`) for **{form['title']}** has been received and is pending staff review."
         else:
-            reply_msg = f"🎉 **Thank you!** Your submission for **{form['title']}** has been recorded successfully."
+            reply_msg = f"🎉 **Thank you!** Your submission (`#{sub_id}`) for **{form['title']}** has been recorded successfully."
 
-        if interaction is not None:
-            if interaction.response.is_done():
-                await interaction.followup.send(reply_msg, ephemeral=True)
+        reply_view = None
+        if is_form_edit_allowed(form):
+            reply_view = discord.ui.View(timeout=None)
+            reply_view.add_item(DynamicFormEditSubmissionButton(sub_id, label="✏️ Edit Submission", style=discord.ButtonStyle.secondary))
+
+        await self._send_interaction_reply(interaction, reply_msg, view=reply_view)
+
+    async def finalize_edit_submission(
+        self,
+        interaction: discord.Interaction,
+        form: Dict[str, Any],
+        sub_id: int,
+        new_answers: Dict[str, Any],
+    ):
+        """Processes a user's submission re-edit: atomically updates DB and edits destination message in-place."""
+        if interaction is not None and not interaction.response.is_done():
+            await interaction.response.defer(ephemeral=True)
+
+        guild = interaction.guild
+        user = interaction.user
+        if not guild:
+            return
+
+        err = self._validate_form_open_state(form, guild.id)
+        if err:
+            await self._send_interaction_reply(interaction, err)
+            return
+
+        if not is_form_edit_allowed(form):
+            await self._send_interaction_reply(interaction, "🔒 Submission editing is disabled for this form.")
+            return
+
+        ok, conflicts, reason = await self.db.update_submission_answers(sub_id, guild.id, user.id, new_answers)
+        if not ok:
+            if reason == "duplicate":
+                notif_embed = build_duplicate_notification_embed(form, conflicts, is_edit=True)
+                await self._send_interaction_reply(
+                    interaction,
+                    "⚠️ **Edit Cancelled:** Duplicate value detected on a unique field. Your previous submission was kept unchanged.",
+                    embed=notif_embed,
+                )
+            elif reason == "reviewed":
+                await self._send_interaction_reply(
+                    interaction,
+                    "ℹ️ This submission has already been reviewed and can no longer be edited."
+                )
             else:
-                await interaction.response.send_message(reply_msg, ephemeral=True)
+                await self._send_interaction_reply(interaction, "❌ Could not update submission. Please try again.")
+            return
+
+        updated_sub = await self.db.get_submission(sub_id, guild_id=guild.id)
+        if not updated_sub:
+            await self._send_interaction_reply(interaction, "❌ Submission record could not be reloaded.")
+            return
+
+        review_enabled = bool(form.get("review_enabled", False))
+        dest_ch_id = form.get("dest_channel_id")
+        dest_channel = await self._resolve_guild_channel(guild, dest_ch_id)
+        if dest_channel and hasattr(dest_channel, "send"):
+            questions = await self.db.get_questions(form["id"])
+            embeds = self._build_submission_embeds(
+                form=form,
+                questions=questions,
+                sub_id=sub_id,
+                user=user,
+                answers=updated_sub.get("answers") or new_answers,
+                review_enabled=review_enabled,
+                edit_count=int(updated_sub.get("edit_count") or 1),
+            )
+            review_view = build_review_view(sub_id) if review_enabled else None
+
+            dest_msg_id = updated_sub.get("dest_message_id")
+            edited_in_place = False
+            if dest_msg_id and hasattr(dest_channel, "fetch_message"):
+                try:
+                    dest_msg = await dest_channel.fetch_message(dest_msg_id)
+                    await dest_msg.edit(embeds=embeds, view=review_view)
+                    edited_in_place = True
+                except Exception as e:
+                    logger.warning("Could not edit destination message #%s in-place: %s", dest_msg_id, e)
+
+            if not edited_in_place:
+                try:
+                    new_msg = await dest_channel.send(
+                        embeds=embeds,
+                        view=review_view,
+                        allowed_mentions=discord.AllowedMentions.none()
+                    )
+                    new_msg_id = getattr(new_msg, "id", None)
+                    if isinstance(new_msg_id, int):
+                        await self.db.update_submission_dest_msg(sub_id, new_msg_id)
+                except Exception as e:
+                    logger.error("Failed to post updated submission to dest_channel #%s: %s", dest_ch_id, e)
+
+        reply_view = discord.ui.View(timeout=None)
+        reply_view.add_item(DynamicFormEditSubmissionButton(sub_id, label="✏️ Edit Again", style=discord.ButtonStyle.secondary))
+        await self._send_interaction_reply(
+            interaction,
+            f"✅ **Submission Updated!** Your response (`#{sub_id}`) for **{form['title']}** has been updated successfully.",
+            view=reply_view,
+        )
 
     # =========================================================================
     # Review System Callbacks & Security Checks
@@ -942,11 +1627,19 @@ class FormsCog(commands.Cog):
         reviewer_name = getattr(reviewer, "name", "Staff Reviewer")
         guild = (interaction.guild if interaction else None) or self.bot.get_guild(form["guild_id"])
         if not guild:
-            if interaction:
-                if interaction.response.is_done():
-                    await interaction.followup.send("❌ Server context unavailable.", ephemeral=True)
-                else:
-                    await interaction.response.send_message("❌ Server context unavailable.", ephemeral=True)
+            await self._send_interaction_reply(interaction, "❌ Server context unavailable.")
+            return False
+
+        # Guard against missing or already-reviewed submissions (race condition / duplicate API calls)
+        sub = await self.db.get_submission(sub_id)
+        if not sub:
+            await self._send_interaction_reply(interaction, "❌ Submission record could not be found.")
+            return False
+        if sub.get("status") in ("approved", "rejected"):
+            await self._send_interaction_reply(
+                interaction,
+                f"ℹ️ This submission has already been reviewed as **{sub['status'].upper()}** by {sub.get('reviewer_name') or 'staff'}."
+            )
             return False
 
         # 1. Update DB
@@ -988,7 +1681,7 @@ class FormsCog(commands.Cog):
         dest_msg_id = sub.get("dest_message_id")
         dest_ch_id = form.get("dest_channel_id")
         if dest_ch_id and dest_msg_id:
-            ch = guild.get_channel(dest_ch_id)
+            ch = await self._resolve_guild_channel(guild, dest_ch_id)
             if ch and hasattr(ch, "fetch_message"):
                 try:
                     msg = await ch.fetch_message(dest_msg_id)
@@ -1020,11 +1713,7 @@ class FormsCog(commands.Cog):
         except Exception:
             pass  # User has DMs disabled
 
-        if interaction is not None:
-            if interaction.response.is_done():
-                await interaction.followup.send(f"✅ Submission **#{sub_id}** approved successfully.", ephemeral=True)
-            else:
-                await interaction.response.send_message(f"✅ Submission **#{sub_id}** approved successfully.", ephemeral=True)
+        await self._send_interaction_reply(interaction, f"✅ Submission **#{sub_id}** approved successfully.")
         return True
 
     async def process_rejection(
@@ -1046,11 +1735,19 @@ class FormsCog(commands.Cog):
         reviewer_name = getattr(reviewer, "name", "Staff Reviewer")
         guild = (interaction.guild if interaction else None) or self.bot.get_guild(form["guild_id"])
         if not guild:
-            if interaction:
-                if interaction.response.is_done():
-                    await interaction.followup.send("❌ Server context unavailable.", ephemeral=True)
-                else:
-                    await interaction.response.send_message("❌ Server context unavailable.", ephemeral=True)
+            await self._send_interaction_reply(interaction, "❌ Server context unavailable.")
+            return False
+
+        # Guard against missing or already-reviewed submissions
+        sub = await self.db.get_submission(sub_id)
+        if not sub:
+            await self._send_interaction_reply(interaction, "❌ Submission record could not be found.")
+            return False
+        if sub.get("status") in ("approved", "rejected"):
+            await self._send_interaction_reply(
+                interaction,
+                f"ℹ️ This submission has already been reviewed as **{sub['status'].upper()}** by {sub.get('reviewer_name') or 'staff'}."
+            )
             return False
 
         # 1. Update DB
@@ -1070,7 +1767,7 @@ class FormsCog(commands.Cog):
         dest_msg_id = sub.get("dest_message_id")
         dest_ch_id = form.get("dest_channel_id")
         if dest_ch_id and dest_msg_id:
-            ch = guild.get_channel(dest_ch_id)
+            ch = await self._resolve_guild_channel(guild, dest_ch_id)
             if ch and hasattr(ch, "fetch_message"):
                 try:
                     msg = await ch.fetch_message(dest_msg_id)
@@ -1095,11 +1792,7 @@ class FormsCog(commands.Cog):
         except Exception:
             pass
 
-        if interaction is not None:
-            if interaction.response.is_done():
-                await interaction.followup.send(f"❌ Submission **#{sub_id}** has been rejected.", ephemeral=True)
-            else:
-                await interaction.response.send_message(f"❌ Submission **#{sub_id}** has been rejected.", ephemeral=True)
+        await self._send_interaction_reply(interaction, f"❌ Submission **#{sub_id}** has been rejected.")
         return True
 
     async def process_staff_dm(
@@ -1120,11 +1813,7 @@ class FormsCog(commands.Cog):
         guild = (interaction.guild if interaction else None) or self.bot.get_guild(form["guild_id"])
         sub = await self.db.get_submission(sub_id)
         if not sub or not guild:
-            if interaction:
-                if interaction.response.is_done():
-                    await interaction.followup.send("❌ Submission or server context unavailable.", ephemeral=True)
-                else:
-                    await interaction.response.send_message("❌ Submission or server context unavailable.", ephemeral=True)
+            await self._send_interaction_reply(interaction, "❌ Submission or server context unavailable.")
             return False
 
         dm_delivered = False
@@ -1146,7 +1835,7 @@ class FormsCog(commands.Cog):
         # Log on destination channel
         dest_ch_id = form.get("dest_channel_id")
         if dest_ch_id:
-            ch = guild.get_channel(dest_ch_id)
+            ch = await self._resolve_guild_channel(guild, dest_ch_id)
             if ch and hasattr(ch, "send"):
                 try:
                     await ch.send(
@@ -1156,15 +1845,11 @@ class FormsCog(commands.Cog):
                 except Exception:
                     pass
 
-        if interaction is not None:
-            if dm_delivered:
-                resp_text = f"✅ Staff DM sent to <@{sub['user_id']}> successfully."
-            else:
-                resp_text = f"⚠️ Could not deliver DM to user (they may have DMs closed), but message was logged to destination channel."
-            if interaction.response.is_done():
-                await interaction.followup.send(resp_text, ephemeral=True)
-            else:
-                await interaction.response.send_message(resp_text, ephemeral=True)
+        if dm_delivered:
+            resp_text = f"✅ Staff DM sent to <@{sub['user_id']}> successfully."
+        else:
+            resp_text = "⚠️ Could not deliver DM to user (they may have DMs closed), but message was logged to destination channel."
+        await self._send_interaction_reply(interaction, resp_text)
         return dm_delivered
 
     # =========================================================================
@@ -1179,7 +1864,8 @@ class FormsCog(commands.Cog):
         review_enabled="Require staff approval/rejection for submissions",
         approved_role="Role to grant automatically upon approval (optional)",
         max_submissions="Max submissions per user (0 for unlimited)",
-        cooldown="Cooldown between submissions in seconds (default: 60)"
+        cooldown="Cooldown between submissions in seconds (default: 60)",
+        allow_edit="Allow users to re-edit their submissions before review (default: True)"
     )
     @app_commands.checks.has_permissions(manage_guild=True)
     async def cmd_create_form(
@@ -1191,7 +1877,8 @@ class FormsCog(commands.Cog):
         review_enabled: bool = False,
         approved_role: Optional[discord.Role] = None,
         max_submissions: int = 0,
-        cooldown: int = 60
+        cooldown: int = 60,
+        allow_edit: bool = True,
     ):
         guild = interaction.guild
         if not guild:
@@ -1223,6 +1910,7 @@ class FormsCog(commands.Cog):
             approved_role_id=approved_role.id if approved_role else None,
             max_submissions_per_user=max_submissions,
             cooldown_seconds=cooldown,
+            allow_edit=allow_edit,
             created_by=f"{interaction.user.name} ({interaction.user.id})"
         )
 
@@ -1242,18 +1930,21 @@ class FormsCog(commands.Cog):
             await interaction.response.send_message("ℹ️ No forms have been created on this server yet. Create one with `/form create`.", ephemeral=True)
             return
 
-        embed = discord.Embed(
-            title=f"📋 Server Forms ({len(forms)})",
-            color=0x6366F1
-        )
+        fields = []
         for f in forms:
             status_emoji = "🔴 Closed" if (f.get("is_closed") or not f.get("is_enabled")) else "🟢 Open"
-            embed.add_field(
-                name=f"#{f['id']}: {f['title']}",
-                value=f"• Status: {status_emoji}\n• Questions: **{f.get('question_count', 0)}**\n• Submissions: **{f.get('total_submissions', 0)}**\n• Review: {'Enabled' if f.get('review_enabled') else 'Disabled'}",
-                inline=True
-            )
-        await interaction.response.send_message(embed=embed, ephemeral=True)
+            fields.append((
+                f"#{f['id']}: {f['title']}",
+                f"• Status: {status_emoji}\n• Questions: **{f.get('question_count', 0)}**\n• Submissions: **{f.get('total_submissions', 0)}**\n• Review: {'Enabled' if f.get('review_enabled') else 'Disabled'}",
+                True
+            ))
+        embeds = build_paginated_embeds(
+            title=f"📋 Server Forms ({len(forms)})",
+            continued_title="📋 Server Forms (Continued)",
+            color=0x6366F1,
+            fields=fields
+        )
+        await interaction.response.send_message(embeds=embeds[:10], ephemeral=True)
 
     @form_group.command(name="publish", description="Publish the public interactive form panel to a channel")
     @app_commands.describe(
@@ -1275,17 +1966,20 @@ class FormsCog(commands.Cog):
             await interaction.followup.send("❌ Form not found on this server.", ephemeral=True)
             return
 
-        questions = await self.db.get_questions(form_id)
-        if not questions:
-            await interaction.followup.send("⚠️ Please add at least one question to the form before publishing (`/form question add`).", ephemeral=True)
+        result = await self.move_or_publish_panel(
+            form=form,
+            target_channel_id=target_ch.id,
+            old_channel_id=form.get("panel_channel_id"),
+            old_message_id=form.get("panel_message_id"),
+        )
+        if not result.get("success"):
+            await interaction.followup.send(f"⚠️ {result.get('error', 'Failed to publish panel.')}", ephemeral=True)
             return
 
-        embed, view = build_panel_embed_and_view(form)
-        msg = await target_ch.send(embed=embed, view=view)
-        await self.db.update_panel_message(form_id, target_ch.id, msg.id)
-
+        jump_url = result.get("jump_url", "")
+        jump_part = f" [Jump to Panel]({jump_url})" if jump_url else ""
         await interaction.followup.send(
-            f"✅ Form **#{form_id}** panel has been published to {target_ch.mention}! [Jump to Panel]({msg.jump_url})",
+            f"✅ Form **#{form_id}** panel has been published to {target_ch.mention}!{jump_part}",
             ephemeral=True
         )
 
@@ -1327,11 +2021,14 @@ class FormsCog(commands.Cog):
             form_id,
             opens_at=target_open,
             closes_at=target_close,
-            is_closed=False
+            is_closed=False,
+            closed_report_sent=False
         )
+        self.invalidate_cache(form_id)
         form["opens_at"] = target_open
         form["closes_at"] = target_close
         form["is_closed"] = 0
+        form["closed_report_sent"] = 0
 
         await self.refresh_panel_message(form)
 
@@ -1352,6 +2049,7 @@ class FormsCog(commands.Cog):
             return
 
         await self.db.set_form_closed(interaction.guild_id, form_id, is_closed=True)  # type: ignore
+        self.invalidate_cache(form_id)
         form["is_closed"] = 1
         await self.refresh_panel_message(form)
         await interaction.response.send_message(f"🔒 Form **#{form_id}** is now closed.", ephemeral=True)
@@ -1365,9 +2063,11 @@ class FormsCog(commands.Cog):
             await interaction.response.send_message("❌ Form not found.", ephemeral=True)
             return
 
-        await self.db.update_form(interaction.guild_id, form_id, is_closed=False, closes_at=None)  # type: ignore
+        await self.db.update_form(interaction.guild_id, form_id, is_closed=False, closes_at=None, closed_report_sent=False)  # type: ignore
+        self.invalidate_cache(form_id)
         form["is_closed"] = 0
         form["closes_at"] = None
+        form["closed_report_sent"] = 0
         await self.refresh_panel_message(form)
         await interaction.response.send_message(f"🟢 Form **#{form_id}** has been reopened.", ephemeral=True)
 
@@ -1432,7 +2132,8 @@ class FormsCog(commands.Cog):
         placeholder="Optional hint text displayed in the input (max 100 chars)",
         required="Whether an answer is mandatory",
         min_length="Minimum character length (0 to 1000)",
-        max_length="Maximum character length (up to 1000)"
+        max_length="Maximum character length (up to 1000)",
+        is_unique="Require unique value across submissions (blocks duplicate entries)"
     )
     @app_commands.choices(style=[
         app_commands.Choice(name="Short Single-Line", value="short"),
@@ -1448,7 +2149,8 @@ class FormsCog(commands.Cog):
         placeholder: Optional[str] = None,
         required: bool = True,
         min_length: int = 0,
-        max_length: int = 1000
+        max_length: int = 1000,
+        is_unique: bool = False,
     ):
         form = await self.db.get_form(interaction.guild_id, form_id)  # type: ignore
         if not form:
@@ -1462,14 +2164,17 @@ class FormsCog(commands.Cog):
             placeholder=placeholder,
             required=required,
             min_length=min_length,
-            max_length=max_length
+            max_length=max_length,
+            is_unique=is_unique,
         )
+        self.invalidate_cache(form_id)
 
         all_q = await self.db.get_questions(form_id)
+        unique_line = "\n• Unique Field: **🔒 Yes (Duplicates Blocked)**" if is_unique else ""
         await interaction.response.send_message(
             f"✅ Question **#{qid}** added to Form **#{form_id}**!\n"
             f"• Label: **{label[:45]}**\n"
-            f"• Style: **{style.capitalize()}**\n"
+            f"• Style: **{style.capitalize()}**{unique_line}\n"
             f"• Total Questions: **{len(all_q)}** (Forms with 6+ questions will automatically use chained multi-page modals).",
             ephemeral=True
         )
@@ -1488,19 +2193,23 @@ class FormsCog(commands.Cog):
             await interaction.response.send_message(f"ℹ️ Form **#{form_id}** currently has no questions.", ephemeral=True)
             return
 
-        embed = discord.Embed(
-            title=f"❓ Questions for Form #{form_id}: {form['title']}",
-            description=f"Total: **{len(questions)}** questions",
-            color=0x6366F1
-        )
+        fields = []
         for idx, q in enumerate(questions, start=1):
             req = "Required" if q.get("required") else "Optional"
-            embed.add_field(
-                name=f"#{idx} (ID: {q['id']}): {q['label']}",
-                value=f"• Style: {q.get('style', 'short').capitalize()} | {req}\n• Limits: {q.get('min_length', 0)}-{q.get('max_length', 1000)} chars\n• Placeholder: `{q.get('placeholder') or 'None'}`",
-                inline=False
-            )
-        await interaction.response.send_message(embed=embed, ephemeral=True)
+            uniq = " | 🔒 Unique" if q.get("is_unique") else ""
+            fields.append((
+                f"#{idx} (ID: {q['id']}): {q['label']}",
+                f"• Style: {q.get('style', 'short').capitalize()} | {req}{uniq}\n• Limits: {q.get('min_length', 0)}-{q.get('max_length', 1000)} chars\n• Placeholder: `{q.get('placeholder') or 'None'}`",
+                False
+            ))
+        embeds = build_paginated_embeds(
+            title=f"❓ Questions for Form #{form_id}: {form['title']}",
+            continued_title=f"❓ Questions for Form #{form_id} (Continued)",
+            description=f"Total: **{len(questions)}** questions",
+            color=0x6366F1,
+            fields=fields
+        )
+        await interaction.response.send_message(embeds=embeds[:10], ephemeral=True)
 
     @question_group.command(name="delete", description="Delete a question from a form")
     @app_commands.describe(form_id="ID of the form", question_id="ID of the question to delete")
@@ -1513,6 +2222,7 @@ class FormsCog(commands.Cog):
 
         success = await self.db.delete_question(form_id, question_id)
         if success:
+            self.invalidate_cache(form_id)
             await interaction.response.send_message(f"🗑️ Question **#{question_id}** deleted from Form **#{form_id}**.", ephemeral=True)
         else:
             await interaction.response.send_message("❌ Question not found on this form.", ephemeral=True)

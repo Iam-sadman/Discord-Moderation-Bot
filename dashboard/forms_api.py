@@ -5,6 +5,7 @@ reordering, Discord panel publishing, submission review actions, and spreadsheet
 """
 
 import asyncio
+import inspect
 import os
 import io
 import time
@@ -46,8 +47,17 @@ def get_forms_cog():
     """Retrieves the FormsCog instance from the running Discord bot."""
     bot = get_bot()
     if bot:
-        return bot.get_cog("FormsCog")
+        cog = bot.get_cog("FormsCog")
+        if cog and inspect.iscoroutinefunction(getattr(cog, "refresh_panel_message", None)):
+            return cog
     return None
+
+
+def _invalidate_cog_cache(form_id: int) -> None:
+    """Invalidates the FormsCog in-memory cache for a form if the cog is loaded."""
+    forms_cog = get_forms_cog()
+    if forms_cog and hasattr(forms_cog, "invalidate_cache"):
+        forms_cog.invalidate_cache(form_id)
 
 
 def verify_internal_secret(req) -> bool:
@@ -90,6 +100,7 @@ async def api_create_form(guild_id: int):
     panel_ch_id = int(data["panel_channel_id"]) if data.get("panel_channel_id") else None
     max_subs = max(0, int(data.get("max_submissions_per_user", 0)))
     cooldown = max(0, int(data.get("cooldown_seconds", 60)))
+    allow_edit = bool(data.get("allow_edit", True))
     opens_at = int(data["opens_at"]) if data.get("opens_at") else None
     closes_at = int(data["closes_at"]) if data.get("closes_at") else None
 
@@ -97,6 +108,11 @@ async def api_create_form(guild_id: int):
     dest_channel = guild.get_channel(dest_ch_id)
     if not dest_channel:
         return jsonify({"error": "Destination channel must belong to this Discord server"}), 400
+
+    if panel_ch_id:
+        panel_channel = guild.get_channel(panel_ch_id)
+        if not panel_channel or not hasattr(panel_channel, "send"):
+            return jsonify({"error": "Public panel channel must belong to this Discord server"}), 400
 
     # Role Hierarchy & Privilege Escalation Guard
     if approved_role_id:
@@ -124,6 +140,7 @@ async def api_create_form(guild_id: int):
         closes_at=closes_at,
         max_submissions_per_user=max_subs,
         cooldown_seconds=cooldown,
+        allow_edit=allow_edit,
         created_by=creator
     )
 
@@ -165,6 +182,9 @@ async def api_update_form(guild_id: int, form_id: int):
     if not data:
         return jsonify({"error": "No update payload provided"}), 400
 
+    old_panel_ch_id = form.get("panel_channel_id")
+    old_panel_msg_id = form.get("panel_message_id")
+
     update_fields: Dict[str, Any] = {}
     if "title" in data:
         update_fields["title"] = str(data["title"]).strip()
@@ -177,7 +197,12 @@ async def api_update_form(guild_id: int, form_id: int):
             return jsonify({"error": "Destination channel must belong to this server"}), 400
         update_fields["dest_channel_id"] = dest_id
     if "panel_channel_id" in data:
-        update_fields["panel_channel_id"] = int(data["panel_channel_id"]) if data["panel_channel_id"] else None
+        new_panel_ch_id = int(data["panel_channel_id"]) if data["panel_channel_id"] else None
+        if new_panel_ch_id:
+            panel_ch = guild.get_channel(new_panel_ch_id)
+            if not panel_ch or not hasattr(panel_ch, "send"):
+                return jsonify({"error": "Public panel channel must belong to this server"}), 400
+        update_fields["panel_channel_id"] = new_panel_ch_id
     if "review_enabled" in data:
         update_fields["review_enabled"] = bool(data["review_enabled"])
     if "approved_role_id" in data:
@@ -200,24 +225,57 @@ async def api_update_form(guild_id: int, form_id: int):
         update_fields["max_submissions_per_user"] = max(0, int(data["max_submissions_per_user"]))
     if "cooldown_seconds" in data:
         update_fields["cooldown_seconds"] = max(0, int(data["cooldown_seconds"]))
+    if "allow_edit" in data:
+        update_fields["allow_edit"] = bool(data["allow_edit"])
     if "opens_at" in data:
         update_fields["opens_at"] = int(data["opens_at"]) if data["opens_at"] else None
     if "closes_at" in data:
-        update_fields["closes_at"] = int(data["closes_at"]) if data["closes_at"] else None
+        new_closes_at = int(data["closes_at"]) if data["closes_at"] else None
+        update_fields["closes_at"] = new_closes_at
+        if new_closes_at != form.get("closes_at"):
+            update_fields["closed_report_sent"] = False
 
     success = await db.update_form(guild_id, form_id, **update_fields)
     if not success:
         return jsonify({"error": "Failed to update form"}), 500
 
-    # Sync updated embed on Discord if published
+    # Sync / move published Discord panel if panel_channel_id or settings changed
     updated_form = await db.get_form(guild_id, form_id)
+    _invalidate_cog_cache(form_id)
     forms_cog = get_forms_cog()
-    if forms_cog and hasattr(forms_cog, "invalidate_cache"):
-        forms_cog.invalidate_cache(form_id)
-    if forms_cog and updated_form and updated_form.get("panel_message_id"):
-        await forms_cog.refresh_panel_message(updated_form)
+    response_msg = "Form updated successfully."
+    panel_moved = False
 
-    return jsonify({"success": True, "message": "Form updated successfully."})
+    if updated_form and old_panel_msg_id:
+        new_panel_ch_id = updated_form.get("panel_channel_id")
+        if new_panel_ch_id is None:
+            if forms_cog:
+                await forms_cog.unpublish_panel_message(guild_id, old_panel_ch_id, old_panel_msg_id)
+            await db.update_form(guild_id, form_id, panel_message_id=None)
+            _invalidate_cog_cache(form_id)
+            response_msg = "Form updated and previous panel removed because no panel channel is selected."
+        elif new_panel_ch_id != old_panel_ch_id:
+            if forms_cog:
+                move_res = await forms_cog.move_or_publish_panel(
+                    updated_form,
+                    new_panel_ch_id,
+                    old_channel_id=old_panel_ch_id,
+                    old_message_id=old_panel_msg_id,
+                )
+                if move_res.get("success"):
+                    panel_moved = True
+                    response_msg = f"Form updated and public panel moved to #{move_res.get('channel_name', new_panel_ch_id)}."
+                else:
+                    await db.update_form(guild_id, form_id, panel_message_id=None)
+                    _invalidate_cog_cache(form_id)
+                    response_msg = f"Form updated, but panel could not be moved: {move_res.get('error')}"
+            else:
+                await db.update_form(guild_id, form_id, panel_message_id=None)
+                _invalidate_cog_cache(form_id)
+        elif forms_cog:
+            await forms_cog.refresh_panel_message(updated_form)
+
+    return jsonify({"success": True, "panel_moved": panel_moved, "message": response_msg})
 
 
 @forms_bp.route("/api/guild/<int:guild_id>/forms/<int:form_id>", methods=["DELETE"])
@@ -227,6 +285,7 @@ async def api_delete_form(guild_id: int, form_id: int):
     success = await db.delete_form(guild_id, form_id)
     if not success:
         return jsonify({"error": "Form not found or could not be deleted"}), 404
+    _invalidate_cog_cache(form_id)
     return jsonify({"success": True, "message": "Form deleted successfully."})
 
 
@@ -257,28 +316,52 @@ async def api_publish_form(guild_id: int, form_id: int):
     if not questions:
         return jsonify({"error": "Cannot publish form without any questions. Add questions first."}), 400
 
+    forms_cog = get_forms_cog()
+    if forms_cog:
+        res = await forms_cog.move_or_publish_panel(
+            form=form,
+            target_channel_id=target_ch.id,
+            old_channel_id=form.get("panel_channel_id"),
+            old_message_id=form.get("panel_message_id"),
+        )
+        if not res.get("success"):
+            status_code = 400 if "questions" in str(res.get("error", "")).lower() else 500
+            return jsonify({"error": res.get("error", "Failed to publish form panel.")}), status_code
+        return jsonify({
+            "success": True,
+            "message": f"Form panel published/updated in #{target_ch.name}.",
+            "message_id": res["message_id"],
+            "jump_url": res.get("jump_url", ""),
+        })
+
     from cogs.forms import build_panel_embed_and_view
     embed, view = build_panel_embed_and_view(form)
 
     try:
         msg = None
-        # If panel is already published to this channel, update/edit it in place
-        if form.get("panel_message_id") and (form.get("panel_channel_id") == target_ch.id):
+        old_panel_ch_id = form.get("panel_channel_id")
+        old_panel_msg_id = form.get("panel_message_id")
+        if old_panel_msg_id and (old_panel_ch_id == target_ch.id):
             try:
-                existing_msg = await target_ch.fetch_message(form["panel_message_id"])
+                existing_msg = await target_ch.fetch_message(old_panel_msg_id)
                 await existing_msg.edit(embed=embed, view=view)
                 msg = existing_msg
             except (discord.NotFound, discord.HTTPException):
                 msg = None
+        elif old_panel_msg_id and old_panel_ch_id and old_panel_ch_id != target_ch.id:
+            old_ch = guild.get_channel(old_panel_ch_id)
+            if old_ch and hasattr(old_ch, "fetch_message"):
+                try:
+                    old_msg = await old_ch.fetch_message(old_panel_msg_id)
+                    await old_msg.delete()
+                except Exception:
+                    pass
 
         if not msg:
             msg = await target_ch.send(embed=embed, view=view)
             await db.update_panel_message(form_id, target_ch.id, msg.id)
 
-        # Invalidate cog cache so bot is updated immediately
-        forms_cog = get_forms_cog()
-        if forms_cog and hasattr(forms_cog, "invalidate_cache"):
-            forms_cog.invalidate_cache(form_id)
+        _invalidate_cog_cache(form_id)
 
         return jsonify({
             "success": True,
@@ -322,6 +405,7 @@ async def api_unpublish_form(guild_id: int, form_id: int):
                 logger.warning("Could not delete panel message during unpublish: %s", e)
 
     await db.update_form(guild_id, form_id, panel_channel_id=None, panel_message_id=None)
+    _invalidate_cog_cache(form_id)
     return jsonify({"success": True, "message": "Form panel unpublished and removed from Discord channel."})
 
 
@@ -336,6 +420,7 @@ async def api_toggle_form_status(guild_id: int, form_id: int):
     new_closed = not bool(form.get("is_closed", False))
     await db.set_form_closed(guild_id, form_id, new_closed)
     form["is_closed"] = 1 if new_closed else 0
+    _invalidate_cog_cache(form_id)
 
     forms_cog = get_forms_cog()
     if forms_cog and form.get("panel_message_id"):
@@ -377,6 +462,7 @@ async def api_add_question(guild_id: int, form_id: int):
     style = "paragraph" if str(data.get("style", "short")).lower() in ("paragraph", "long", "textarea") else "short"
     placeholder = str(data.get("placeholder", "")).strip()[:100] or None
     required = bool(data.get("required", True))
+    is_unique = bool(data.get("is_unique", False))
     min_len = max(0, min(int(data.get("min_length") or 0), 1000))
     max_len = max(1, min(int(data.get("max_length") or 1000), 1000))
     if min_len > max_len:
@@ -389,13 +475,12 @@ async def api_add_question(guild_id: int, form_id: int):
         placeholder=placeholder,
         required=required,
         min_length=min_len,
-        max_length=max_len
+        max_length=max_len,
+        is_unique=is_unique,
     )
 
     # Invalidate cog cache
-    forms_cog = get_forms_cog()
-    if forms_cog and hasattr(forms_cog, "invalidate_cache"):
-        forms_cog.invalidate_cache(form_id)
+    _invalidate_cog_cache(form_id)
 
     questions = await db.get_questions(form_id)
     return jsonify({"success": True, "question_id": qid, "questions": questions, "message": "Question added successfully."})
@@ -417,11 +502,13 @@ async def api_update_question(guild_id: int, form_id: int, question_id: int):
     if "label" in data:
         update_fields["label"] = str(data["label"]).strip()[:45]
     if "style" in data:
-        update_fields["style"] = "paragraph" if str(data["style"]).lower() in ("paragraph", "long") else "short"
+        update_fields["style"] = "paragraph" if str(data["style"]).lower() in ("paragraph", "long", "textarea") else "short"
     if "placeholder" in data:
         update_fields["placeholder"] = str(data["placeholder"]).strip()[:100] or None
     if "required" in data:
         update_fields["required"] = bool(data["required"])
+    if "is_unique" in data:
+        update_fields["is_unique"] = bool(data["is_unique"])
     if "min_length" in data:
         update_fields["min_length"] = max(0, min(int(data["min_length"] or 0), 1000))
     if "max_length" in data:
@@ -432,9 +519,7 @@ async def api_update_question(guild_id: int, form_id: int, question_id: int):
         return jsonify({"error": "Question not found or update failed"}), 404
 
     # Invalidate cog cache
-    forms_cog = get_forms_cog()
-    if forms_cog and hasattr(forms_cog, "invalidate_cache"):
-        forms_cog.invalidate_cache(form_id)
+    _invalidate_cog_cache(form_id)
 
     questions = await db.get_questions(form_id)
     return jsonify({"success": True, "questions": questions, "message": "Question updated successfully."})
@@ -453,9 +538,7 @@ async def api_delete_question(guild_id: int, form_id: int, question_id: int):
         return jsonify({"error": "Question not found"}), 404
 
     # Invalidate cog cache
-    forms_cog = get_forms_cog()
-    if forms_cog and hasattr(forms_cog, "invalidate_cache"):
-        forms_cog.invalidate_cache(form_id)
+    _invalidate_cog_cache(form_id)
 
     questions = await db.get_questions(form_id)
     return jsonify({"success": True, "questions": questions, "message": "Question deleted."})
@@ -477,9 +560,7 @@ async def api_reorder_questions(guild_id: int, form_id: int):
     await db.reorder_questions(form_id, q_ids)
 
     # Invalidate cog cache
-    forms_cog = get_forms_cog()
-    if forms_cog and hasattr(forms_cog, "invalidate_cache"):
-        forms_cog.invalidate_cache(form_id)
+    _invalidate_cog_cache(form_id)
 
     questions = await db.get_questions(form_id)
     return jsonify({"success": True, "questions": questions, "message": "Questions reordered successfully."})
@@ -534,6 +615,11 @@ async def api_review_submission(guild_id: int, form_id: int, sub_id: int):
 
     if action not in ("approve", "reject", "dm"):
         return jsonify({"error": "Invalid action. Supported: 'approve', 'reject', 'dm'"}), 400
+
+    if action in ("approve", "reject") and sub.get("status") in ("approved", "rejected"):
+        return jsonify({
+            "error": f"Submission #{sub_id} has already been reviewed as '{sub['status']}'."
+        }), 409
 
     forms_cog = get_forms_cog()
     reviewer_name = session.get("user_id") or "Dashboard Admin"
