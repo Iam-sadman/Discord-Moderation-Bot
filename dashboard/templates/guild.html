@@ -2904,6 +2904,10 @@
             <!-- Populated dynamically with question label and answer -->
         </div>
 
+        <div id="sd-edit-history-box" class="edit-history-section">
+            <!-- Populated dynamically with submission edit history -->
+        </div>
+
         <div id="sd-review-info-box" class="gh-s304">
             <!-- Populated dynamically with reviewer note -->
         </div>
@@ -8554,7 +8558,10 @@ async function saveCurrentTemplate() {
                             </div>
                         </div>
                     </td>
-                    <td class="text-muted" style="font-size: 12px;">${escapeHtml(s.created_at || '')}</td>
+                    <td class="text-muted" style="font-size: 12px;">
+                        ${escapeHtml(s.created_at || '')}
+                        ${s.edit_count > 0 ? `<span class="sub-edited-pill" title="Edited ${s.edit_count}x at ${escapeHtml(s.edited_at || '')}">✏️ ${s.edit_count}x</span>` : ''}
+                    </td>
                     <td>${statusBadge}</td>
                     <td class="snippet-cell">
                         ${snippet}
@@ -8627,6 +8634,49 @@ async function saveCurrentTemplate() {
         `;
 
         document.getElementById('modal-submission-details').style.display = 'flex';
+        loadSubmissionEditHistory(sub.id);
+    }
+
+    async function loadSubmissionEditHistory(subId) {
+        const box = document.getElementById('sd-edit-history-box');
+        if (!box) return;
+        box.style.display = 'none';
+        box.innerHTML = '';
+
+        const data = await apiRequest(`/api/guild/${guildId}/forms/${currentViewingFormId}/submissions/${subId}/edits`, 'GET');
+        if (!data || !data.success || !Array.isArray(data.edits) || data.edits.length === 0) {
+            return;
+        }
+
+        const totalEdits = data.edits.length;
+        const entriesHtml = data.edits.map((ed, idx) => {
+            const editNum = totalEdits - idx;
+            const diffs = (ed.changed_fields || []).map(cf => `
+                <div class="edit-history-diff-item">
+                    <div class="edit-history-field-label">${escapeHtml(cf.label || ('Question #' + cf.question_id))}</div>
+                    <div class="edit-history-old">− Before: ${cf.old_value ? escapeHtml(cf.old_value) : '<em>(empty)</em>'}</div>
+                    <div class="edit-history-new">+ After: ${cf.new_value ? escapeHtml(cf.new_value) : '<em>(empty)</em>'}</div>
+                </div>
+            `).join('');
+
+            return `
+                <div class="edit-history-entry">
+                    <div class="edit-history-entry-header">
+                        <span class="font-semibold text-white">✏️ Edit #${editNum}</span>
+                        <span>${escapeHtml(ed.edited_at || '')}</span>
+                    </div>
+                    ${diffs || '<div class="text-muted" style="font-size:12px;">No field changes recorded.</div>'}
+                </div>
+            `;
+        }).join('');
+
+        box.innerHTML = `
+            <div class="edit-history-title">
+                <span>🕒 Edit History Log (${totalEdits} ${totalEdits === 1 ? 'edit' : 'edits'})</span>
+            </div>
+            <div class="edit-history-list">${entriesHtml}</div>
+        `;
+        box.style.display = 'block';
     }
 
     function closeSubmissionDetailsModal() {

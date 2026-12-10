@@ -173,6 +173,26 @@ class FormsDB:
                 "CREATE INDEX IF NOT EXISTS idx_form_unique_sub ON form_unique_values(submission_id);"
             )
 
+            # 5. Submission edit audit log table
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS form_submission_edits (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    submission_id INTEGER NOT NULL,
+                    form_id INTEGER NOT NULL,
+                    guild_id INTEGER NOT NULL,
+                    editor_id INTEGER NOT NULL,
+                    old_answers_json TEXT NOT NULL,
+                    new_answers_json TEXT NOT NULL,
+                    changed_fields_json TEXT NOT NULL,
+                    edited_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    FOREIGN KEY(submission_id) REFERENCES form_submissions(id) ON DELETE CASCADE,
+                    FOREIGN KEY(form_id) REFERENCES forms(id) ON DELETE CASCADE
+                );
+            """)
+            await db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_form_sub_edits_sub ON form_submission_edits(submission_id, id DESC);"
+            )
+
             # Ensure existing unique questions are indexed for non-rejected submissions
             cur_uq = await db.execute("SELECT id, form_id FROM form_questions WHERE is_unique = 1")
             uq_rows = await cur_uq.fetchall()
@@ -709,6 +729,36 @@ class FormsDB:
                 await db.rollback()
                 raise
 
+    async def get_submission_edits(self, sub_id: int, guild_id: int) -> List[Dict[str, Any]]:
+        """Returns the chronological edit audit log (newest first) for a submission."""
+        await self.init_db()
+        async with self.get_connection() as db:
+            cursor = await db.execute("""
+                SELECT id, submission_id, form_id, guild_id, editor_id,
+                       old_answers_json, new_answers_json, changed_fields_json, edited_at
+                FROM form_submission_edits
+                WHERE submission_id = ? AND guild_id = ?
+                ORDER BY id DESC
+            """, (sub_id, guild_id))
+            rows = await cursor.fetchall()
+            edits: List[Dict[str, Any]] = []
+            for r in rows:
+                item = dict(r)
+                try:
+                    item["changed_fields"] = json.loads(item.get("changed_fields_json") or "[]")
+                except Exception:
+                    item["changed_fields"] = []
+                try:
+                    item["old_answers"] = json.loads(item.get("old_answers_json") or "{}")
+                except Exception:
+                    item["old_answers"] = {}
+                try:
+                    item["new_answers"] = json.loads(item.get("new_answers_json") or "{}")
+                except Exception:
+                    item["new_answers"] = {}
+                edits.append(item)
+            return edits
+
     async def get_user_editable_submissions(
         self,
         form_id: int,
@@ -751,7 +801,7 @@ class FormsDB:
             await db.execute("BEGIN IMMEDIATE")
             try:
                 cur = await db.execute(
-                    "SELECT id, form_id, user_id, status FROM form_submissions WHERE id = ? AND guild_id = ?",
+                    "SELECT id, form_id, user_id, status, answers_json FROM form_submissions WHERE id = ? AND guild_id = ?",
                     (sub_id, guild_id)
                 )
                 row = await cur.fetchone()
@@ -763,11 +813,12 @@ class FormsDB:
                     return False, [], "reviewed"
 
                 form_id = row["form_id"]
-                cur_q = await db.execute(
-                    "SELECT id, label FROM form_questions WHERE form_id = ? AND is_unique = 1 ORDER BY position ASC, id ASC",
+                cur_all_q = await db.execute(
+                    "SELECT id, label, is_unique FROM form_questions WHERE form_id = ? ORDER BY position ASC, id ASC",
                     (form_id,)
                 )
-                unique_qs = [dict(r) for r in await cur_q.fetchall()]
+                all_qs = [dict(r) for r in await cur_all_q.fetchall()]
+                unique_qs = [q for q in all_qs if q.get("is_unique")]
                 conflicts = await self._collect_unique_conflicts(
                     db, form_id, unique_qs, answers, exclude_sub_id=sub_id
                 )
@@ -775,11 +826,46 @@ class FormsDB:
                     await db.rollback()
                     return False, conflicts, "duplicate"
 
+                old_answers_str = row["answers_json"] or "{}"
+                try:
+                    old_answers = json.loads(old_answers_str)
+                except Exception:
+                    old_answers = {}
+
+                changed_fields: List[Dict[str, Any]] = []
+                for q in all_qs:
+                    qid_str = str(q["id"])
+                    old_val = old_answers.get(qid_str) if qid_str in old_answers else old_answers.get(q["id"])
+                    new_val = answers.get(qid_str) if qid_str in answers else answers.get(q["id"])
+                    old_text = "" if old_val is None else str(old_val)
+                    new_text = "" if new_val is None else str(new_val)
+                    if old_text != new_text:
+                        changed_fields.append({
+                            "question_id": q["id"],
+                            "label": q["label"],
+                            "old_value": old_text,
+                            "new_value": new_text,
+                        })
+
+                if not changed_fields:
+                    await db.commit()
+                    return True, [], "ok"
+
                 await db.execute("""
                     UPDATE form_submissions
                     SET answers_json = ?, edit_count = COALESCE(edit_count, 0) + 1, edited_at = CURRENT_TIMESTAMP
                     WHERE id = ? AND guild_id = ?
                 """, (answers_str, sub_id, guild_id))
+
+                await db.execute("""
+                    INSERT INTO form_submission_edits (
+                        submission_id, form_id, guild_id, editor_id,
+                        old_answers_json, new_answers_json, changed_fields_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """, (
+                    sub_id, form_id, guild_id, user_id,
+                    old_answers_str, answers_str, json.dumps(changed_fields, ensure_ascii=False)
+                ))
 
                 await db.execute("DELETE FROM form_unique_values WHERE submission_id = ?", (sub_id,))
                 if unique_qs:
@@ -793,6 +879,36 @@ class FormsDB:
             except Exception:
                 await db.rollback()
                 raise
+
+    async def get_submission_edits(self, sub_id: int, guild_id: int) -> List[Dict[str, Any]]:
+        """Returns the chronological edit audit log (newest first) for a submission."""
+        await self.init_db()
+        async with self.get_connection() as db:
+            cursor = await db.execute("""
+                SELECT id, submission_id, form_id, guild_id, editor_id,
+                       old_answers_json, new_answers_json, changed_fields_json, edited_at
+                FROM form_submission_edits
+                WHERE submission_id = ? AND guild_id = ?
+                ORDER BY id DESC
+            """, (sub_id, guild_id))
+            rows = await cursor.fetchall()
+            edits: List[Dict[str, Any]] = []
+            for r in rows:
+                item = dict(r)
+                try:
+                    item["changed_fields"] = json.loads(item.get("changed_fields_json") or "[]")
+                except Exception:
+                    item["changed_fields"] = []
+                try:
+                    item["old_answers"] = json.loads(item.get("old_answers_json") or "{}")
+                except Exception:
+                    item["old_answers"] = {}
+                try:
+                    item["new_answers"] = json.loads(item.get("new_answers_json") or "{}")
+                except Exception:
+                    item["new_answers"] = {}
+                edits.append(item)
+            return edits
 
     async def create_submission(
         self,

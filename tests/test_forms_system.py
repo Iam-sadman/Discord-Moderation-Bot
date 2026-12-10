@@ -1298,6 +1298,91 @@ class TestFormsSystem(unittest.IsolatedAsyncioTestCase):
             q_list = (await res_q.get_json())["questions"]
             self.assertEqual(q_list[0]["is_unique"], 1)
 
+    async def test_27_submission_edit_history_log_and_csv_latest_only(self):
+        """Test edit history audit log (when & what changed) and CSV exporting only the latest updated response."""
+        form_id = await self.db.create_form(
+            guild_id=self.guild_id,
+            title="Audit & CSV Form",
+            dest_channel_id=self.dest_channel_id,
+            allow_edit=True
+        )
+        q1 = await self.db.add_question(form_id, "Full Name")
+        q2 = await self.db.add_question(form_id, "Phone")
+
+        user_id = 555666777
+        sub_id = await self.db.create_submission(
+            form_id, self.guild_id, user_id, "AuditUser", "0", None,
+            {str(q1): "Initial Name", str(q2): "01700000000"}
+        )
+
+        # Initially no edit logs
+        self.assertEqual(await self.db.get_submission_edits(sub_id, self.guild_id), [])
+
+        # Edit #1: change Full Name only
+        ok1, _, _ = await self.db.update_submission_answers(
+            sub_id, self.guild_id, user_id,
+            {str(q1): "Updated Name v1", str(q2): "01700000000"}
+        )
+        self.assertTrue(ok1)
+
+        # Edit #2: change Phone only
+        ok2, _, _ = await self.db.update_submission_answers(
+            sub_id, self.guild_id, user_id,
+            {str(q1): "Updated Name v1", str(q2): "01899999999"}
+        )
+        self.assertTrue(ok2)
+
+        # No-op edit (identical values) should not add a duplicate log entry
+        ok_noop, _, _ = await self.db.update_submission_answers(
+            sub_id, self.guild_id, user_id,
+            {str(q1): "Updated Name v1", str(q2): "01899999999"}
+        )
+        self.assertTrue(ok_noop)
+
+        sub = await self.db.get_submission(sub_id, guild_id=self.guild_id)
+        self.assertEqual(sub["edit_count"], 2)
+
+        # Verify edit history via Dashboard API (newest first)
+        async with self.client.session_transaction() as sess:
+            sess["user_id"] = "Admin"
+            sess["role"] = "Administrator"
+
+        with patch.object(self.app, "discord_bot", self.mock_bot):
+            res_edits = await self.client.get(
+                f"/api/guild/{self.guild_id}/forms/{form_id}/submissions/{sub_id}/edits"
+            )
+            self.assertEqual(res_edits.status_code, 200)
+            edits_data = await res_edits.get_json()
+            edits = edits_data["edits"]
+            self.assertEqual(len(edits), 2)
+
+            # Latest edit (#2) changed Phone
+            self.assertTrue(edits[0]["edited_at"])
+            self.assertEqual(len(edits[0]["changed_fields"]), 1)
+            self.assertEqual(edits[0]["changed_fields"][0]["label"], "Phone")
+            self.assertEqual(edits[0]["changed_fields"][0]["old_value"], "01700000000")
+            self.assertEqual(edits[0]["changed_fields"][0]["new_value"], "01899999999")
+
+            # Earlier edit (#1) changed Full Name
+            self.assertEqual(len(edits[1]["changed_fields"]), 1)
+            self.assertEqual(edits[1]["changed_fields"][0]["label"], "Full Name")
+            self.assertEqual(edits[1]["changed_fields"][0]["old_value"], "Initial Name")
+            self.assertEqual(edits[1]["changed_fields"][0]["new_value"], "Updated Name v1")
+
+            # CSV export must contain ONLY 1 data row with the latest updated values
+            res_csv = await self.client.get(
+                f"/api/guild/{self.guild_id}/forms/{form_id}/export?format=csv&status=all"
+            )
+            self.assertEqual(res_csv.status_code, 200)
+            csv_bytes = await res_csv.get_data()
+            csv_text = csv_bytes.decode("utf-8-sig")
+            lines = [ln for ln in csv_text.splitlines() if ln.strip()]
+            self.assertEqual(len(lines), 2, "CSV should have 1 header row + 1 latest submission row")
+            self.assertIn("Updated Name v1", csv_text)
+            self.assertIn("01899999999", csv_text)
+            self.assertNotIn("Initial Name", csv_text)
+            self.assertNotIn("01700000000", csv_text)
+
 
 if __name__ == "__main__":
     unittest.main()

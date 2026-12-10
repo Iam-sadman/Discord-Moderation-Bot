@@ -594,6 +594,22 @@ async def api_list_submissions(guild_id: int, form_id: int):
     })
 
 
+@forms_bp.route("/api/guild/<int:guild_id>/forms/<int:form_id>/submissions/<int:sub_id>/edits", methods=["GET"])
+async def api_get_submission_edits(guild_id: int, form_id: int, sub_id: int):
+    """Returns the edit history audit log for a specific submission."""
+    db = FormsDB.get_instance()
+    form = await db.get_form(guild_id, form_id)
+    if not form:
+        return jsonify({"error": "Form not found"}), 404
+
+    sub = await db.get_submission(sub_id, guild_id=guild_id)
+    if not sub or sub.get("form_id") != form_id:
+        return jsonify({"error": "Submission not found"}), 404
+
+    edits = await db.get_submission_edits(sub_id, guild_id)
+    return jsonify({"success": True, "edits": edits})
+
+
 @forms_bp.route("/api/guild/<int:guild_id>/forms/<int:form_id>/submissions/<int:sub_id>/review", methods=["POST"])
 async def api_review_submission(guild_id: int, form_id: int, sub_id: int):
     """
